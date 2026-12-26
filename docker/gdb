@@ -1,0 +1,16 @@
+#!/bin/sh
+# gdb wrapper for the live-weights container. The engine runs in another
+# container of the same pod: same pids, different filesystem. Stock gdb then
+# tries to enter the engine's mount namespace to read its binary, which needs
+# CAP_SYS_ADMIN. Pointing the sysroot at /proc/PID/root reads the same files
+# without entering it. Every call in live-weights passes -p PID.
+pid=
+prev=
+for a in "$@"; do
+    [ "$prev" = "-p" ] && pid=$a
+    prev=$a
+done
+if [ -n "$pid" ]; then
+    exec /usr/bin/gdb -iex "set sysroot /proc/$pid/root" "$@"
+fi
+exec /usr/bin/gdb "$@"

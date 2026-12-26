@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# live-weights in containers (rootless podman). See docker/README.md.
+#
+#   docker/lw.sh build        build the panel image
+#   docker/lw.sh install      download the GGUF of LW_QUANT into $LW_MODELS/$LW_QUANT (resumes)
+#   docker/lw.sh verify       check size and SHA-256 of every shard (a few minutes); `up` requires it
+#   docker/lw.sh preflight    check everything `up` needs, without starting anything
+#   docker/lw.sh up           start the pod: Gufo + panel
+#   docker/lw.sh down         stop and remove the pod (edits live only in memory: this undoes them)
+#   docker/lw.sh logs [gufo|panel]
+#   docker/lw.sh status
+#
+# Settings (environment):
+#   LW_QUANT      UD-Q8_K_XL (default) or Q8_0, both from unsloth/Qwen4-35B-A3B-GGUF
+#   LW_SPEC       dflash2 (default), mtp or off: Gufo's speculative decoding, see docker/README.md
+#   LW_MODELS     host folder holding the model files       (default: ~/models/gufo)
+#   LW_PORT       host port for the panel                   (default: 8198)
+#   LW_VIEW_NETS  networks that may open the panel, view-only (default: 192.168.188.0/24, the wired LAN)
+#   LW_GGML       host path to llama.cpp libggml-base.so, only for K-quant edits (optional)
+#   LW_GUFO_ARGS  extra arguments for `gufo serve llm`, e.g. "--context 32768" (optional)
+#   LW_STALL_MS   Gufo exits (and is restarted) after this long with no progress (default 120000; 0 = off)
+#
+# View-only: every address allowed to connect (PESOS_REDES) is also listed as "this machine"
+# (PESOS_LOCAIS), which the panel lets look but never edit. Nobody edits through the UI.
+# Allowing edits later is a deliberate change to this script, not a setting.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+GUFO_IMAGE="${GUFO_IMAGE:-ghcr.io/gufo-org/toolboxes/gufo-runtime:0.42.0}"
+PANEL_IMAGE="${PANEL_IMAGE:-localhost/live-weights-panel:latest}"
+LW_MODELS="${LW_MODELS:-$HOME/models/gufo}"
+LW_QUANT="${LW_QUANT:-UD-Q8_K_XL}"
+LW_SPEC="${LW_SPEC:-dflash2}"
+# Rootless podman (pasta) shows connections from the host as coming from 169.254.1.2.
+HOST_SEEN_AS=169.254.1.2
+LW_VIEW_NETS="${LW_VIEW_NETS:-192.168.188.0/24}"
+LW_NETS="127.0.0.0/8,$HOST_SEEN_AS/32,$LW_VIEW_NETS"   # PESOS_REDES: who may connect at all
+LW_LOCAIS="$LW_NETS"                                   # PESOS_LOCAIS: the same set, so none of them may edit
+LW_PORT="${LW_PORT:-8198}"
+POD=live-weights
+GPU=(--device /dev/kfd --device /dev/dri --group-add keep-groups --ulimit memlock=-1:-1 --security-opt label=disable)
+
+HF_REPO=unsloth/Qwen4-35B-A3B-GGUF
+HF_REV=3260a77d6f04ad2a5b227b1915b6a1d148140fad   # repo revision the sizes and hashes below were read from (2026-12-26)
+# shard (relative to LW_MODELS)  bytes  sha256
+case "$LW_QUANT" in
+UD-Q8_K_XL)   # Gufo 0.42 pins exactly these two hashes for its qwen4-35b-a3b-q8 model.
+    SHARDS=("UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf 40530169952 30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"
+            "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf 21760487616 537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e") ;;
+Q8_0)
+    SHARDS=("Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf 38232743776 6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04"
+            "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf 21760487616 537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e") ;;
+*) echo "LW_QUANT must be UD-Q8_K_XL or Q8_0" >&2; exit 1 ;;
+esac
+GGUF="${SHARDS[0]%% *}"                # first shard: what Gufo's --model gets
+# DFlash2 drafter: the one Gufo 0.42 pins (same SHA-256), from its own repo.
+DRAFT_REPO=gufo-org/Qwen4-35B-A3B-DFlash2-GGUF
+DRAFT_REV=66d7eb473e4a26ce6331e7cf78a2551b439e341a
+DRAFT="DFlash2/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf 240356608 a03cca1d7211e663fd032689fe8c128c7d7e8cb47f19632747875fa75cee0cac"
+case "$LW_SPEC" in
+dflash2) SHARDS+=("$DRAFT"); SPEC_ARGS=(--speculative dflash2 --dflash-model "/models/${DRAFT%% *}") ;;
+mtp)     SPEC_ARGS=(--speculative mtp) ;;    # the UD file carries its own MTP block: no extra file
+off)     SPEC_ARGS=(--speculative off) ;;
+*) echo "LW_SPEC must be dflash2, mtp or off" >&2; exit 1 ;;
+esac
+STAMP="$LW_MODELS/$LW_QUANT/.verified"
+
+sizes_ok() {
+    local s f n
+    for s in "${SHARDS[@]}"; do
+        read -r f n _ <<<"$s"
+        [[ -f "$LW_MODELS/$f" && "$(stat -c %s "$LW_MODELS/$f")" == "$n" ]] || return 1
+    done
+}
+
+verified() {   # stamp written by `verify`, and no shard changed since
+    [[ -f "$STAMP" ]] && sizes_ok || return 1
+    local s f
+    for s in "${SHARDS[@]}"; do
+        read -r f _ <<<"$s"
+        [[ "$LW_MODELS/$f" -ot "$STAMP" ]] || return 1
+    done
+}
+
+case "${1:-}" in
+build)
+    podman build -t "$PANEL_IMAGE" -f "$REPO/docker/Dockerfile" "$REPO"
+    ;;
+install)
+    for s in "${SHARDS[@]}"; do
+        read -r f n _ <<<"$s"
+        mkdir -p "$(dirname "$LW_MODELS/$f")"
+        if [[ -f "$LW_MODELS/$f" && "$(stat -c %s "$LW_MODELS/$f")" == "$n" ]]; then echo "have $f"; continue; fi
+        if [[ "$s" == "$DRAFT" ]]; then url="https://huggingface.co/$DRAFT_REPO/resolve/$DRAFT_REV/$(basename "$f")"
+        else url="https://huggingface.co/$HF_REPO/resolve/$HF_REV/$f"; fi
+        # -C - resumes a partial download.
+        curl -fL -C - --retry 5 --retry-delay 10 ${HF_TOKEN:+-H "Authorization: Bearer $HF_TOKEN"} -o "$LW_MODELS/$f" "$url"
+    done
+    echo "Now: $0 verify"
+    ;;
+verify)
+    rm -f "$STAMP"
+    bad=0
+    for s in "${SHARDS[@]}"; do
+        read -r f n h <<<"$s"
+        if [[ ! -f "$LW_MODELS/$f" ]]; then echo "MISSING  $f"; bad=1; continue; fi
+        got=$(stat -c %s "$LW_MODELS/$f")
+        if [[ "$got" != "$n" ]]; then echo "SIZE     $f: $got of $n bytes"; bad=1; continue; fi
+        echo "hashing  $f ..."
+        if [[ "$(sha256sum "$LW_MODELS/$f" | cut -d' ' -f1)" == "$h" ]]; then echo "OK       $f"; else echo "SHA256   $f does not match"; bad=1; fi
+    done
+    [[ $bad == 0 ]] && touch "$STAMP" && echo "All shards verified."
+    exit $bad
+    ;;
+preflight)
+    ok=1; say() { printf '%-6s %s\n' "$1" "$2"; [[ "$1" == FAIL ]] && ok=0; true; }
+    podman image exists "$GUFO_IMAGE" && say ok "Gufo image $GUFO_IMAGE" || say FAIL "Gufo image missing: podman pull $GUFO_IMAGE"
+    podman image exists "$PANEL_IMAGE" && say ok "panel image $PANEL_IMAGE" || say FAIL "panel image missing: $0 build"
+    if verified; then say ok "model $LW_QUANT verified ($LW_MODELS/$GGUF)$([[ $LW_SPEC == dflash2 ]] && echo ', with the DFlash2 drafter')"
+    elif sizes_ok; then say FAIL "model $LW_QUANT complete but not verified: $0 verify"
+    else say FAIL "model $LW_QUANT (LW_SPEC=$LW_SPEC) not fully downloaded: $0 install"; fi
+    [[ $LW_SPEC == off ]] && say ok "drafting off: slowest, safest for Pulse/Trace" \
+        || say warn "drafting $LW_SPEC: ~2x faster answers; Pulse/Trace layer reads not yet verified with it (LW_SPEC=off if they fail)"
+    [[ -r /dev/kfd && -d /dev/dri ]] && say ok "GPU devices /dev/kfd /dev/dri" || say FAIL "no /dev/kfd or /dev/dri"
+    gtt=$(cat /sys/class/drm/card*/device/mem_info_gtt_total 2>/dev/null | sort -n | tail -1)
+    (( ${gtt:-0} > 80 * 1024**3 )) && say ok "GPU can map $((gtt / 1024**3)) GiB (GTT)" || say FAIL "GTT only $((${gtt:-0} / 1024**3)) GiB; the model needs ~62 GB"
+    avail=$(awk '/MemAvailable/ {print int($2/1024/1024)}' /proc/meminfo)
+    (( avail > 75 )) && say ok "$avail GiB RAM available" || say FAIL "only $avail GiB RAM available; the model needs ~62 GB plus cache"
+    podman pod exists "$POD" && say FAIL "pod $POD already exists: $0 down" || say ok "no pod $POD running"
+    ss -Htln "sport = :$LW_PORT" | grep -q . && say FAIL "port $LW_PORT in use on the host" || say ok "port $LW_PORT free"
+    pgrep -f '(gufo serve|llama-server)' >/dev/null && say warn "another gufo/llama-server runs on the host (memory)" || say ok "no other engine on the host"
+    # Gufo calibrates its kernel layout at load time; under other host load it can choose another one.
+    load=$(cut -d' ' -f1 /proc/loadavg)
+    awk "BEGIN{exit !($load < 2)}" && say ok "host idle (load $load): load-time calibration is clean" || say warn "host load $load: Gufo may calibrate a slower layout; start when idle"
+    prof=$(powerprofilesctl get 2>/dev/null || echo unknown)
+    [[ $prof == performance ]] && say ok "power profile performance" || say warn "power profile $prof (Gufo's host guide recommends a throughput-performance profile for sustained inference: powerprofilesctl set performance)"
+    vram=$(cat /sys/class/drm/card*/device/mem_info_vram_total 2>/dev/null | sort -n | tail -1)
+    (( ${vram:-0} <= 536870912 )) && say ok "BIOS VRAM carve-out 512 MiB" || say warn "BIOS VRAM carve-out $((vram / 1024**2)) MiB; Gufo recommends the 512 MiB minimum (BIOS setting)"
+    grep -q LOCAIS_REDES "$REPO/sandbox.py" && say ok "view-only for $LW_NETS" \
+        || say FAIL "sandbox.py does not read PESOS_LOCAIS networks: viewers would be able to edit"
+    cmdline=$(cat /proc/cmdline)
+    [[ $cmdline == *amdgpu.gttsize=* ]] && say ok "amdgpu.gttsize set" \
+        || say warn "no amdgpu.gttsize on the kernel command line (GTT is $((gtt / 1024**3)) GiB from ttm.pages_limit; Gufo's guide for 128 GB: amdgpu.gttsize=126976 ttm.pages_limit=32505856)"
+    kmaj=$(uname -r | cut -d. -f1); kmin=$(uname -r | cut -d. -f2)
+    (( kmaj > 6 || (kmaj == 6 && kmin >= 18) )) && say ok "kernel $(uname -r) (Gufo needs >= 6.18.4; load-hang issue #2042 is < 6.16 only)" || say FAIL "kernel $(uname -r) below Gufo's 6.18.4 minimum"
+    fw=$(dpkg-query -W -f '${Version}' linux-firmware 2>/dev/null | grep -oE '^[0-9]{8}')
+    [[ -z $fw ]] && say warn "linux-firmware version unknown (needs >= 20260110, not 20251125)" \
+        || { (( fw >= 20260110 )) && say ok "linux-firmware $fw (>= 20260110)" || say FAIL "linux-firmware $fw: Gufo needs >= 20260110 (20251125 breaks ROCm on gfx1151)"; }
+    echo "gufo cmd: gufo serve --host 127.0.0.1 --port 8091 llm --model /models/$GGUF ${SPEC_ARGS[*]} --stall-timeout-ms ${LW_STALL_MS:-120000} ${LW_GUFO_ARGS:-}"
+    [[ $ok == 1 ]] && echo "Ready for: $0 up" || { echo "Not ready."; exit 1; }
+    ;;
+up)
+    verified || { echo "Model $LW_QUANT not verified. Run: $0 install && $0 verify" >&2; exit 1; }
+    podman pod exists "$POD" && { echo "Pod $POD already exists. Run: $0 down" >&2; exit 1; }
+    # One pod, shared network and process namespaces: the panel sees Gufo's pid and its 127.0.0.1:8091.
+    # Only the panel port is published. The model port stays inside the pod, so the panel's
+    # "exclusive window" (an iptables rule in the pod) really is the only way in while weights are edited.
+    podman pod create --name "$POD" --share net,ipc,uts,pid -p "$LW_PORT:8198"
+    # Gufo, stock image. Drafting per LW_SPEC: Gufo states greedy output is identical with and without it.
+    # shellcheck disable=SC2086
+    # After a GPU reset Gufo logs event=device_lost and exits with status 75, expecting a supervisor
+    # to restart it; --stall-timeout-ms turns a silent GPU hang into the same exit (Gufo docs:
+    # troubleshooting.md, server.md). on-failure:3 stops a crash loop. The health check is
+    # Gufo's own /ready probe (toolboxes quadlet.md: 300 s start period, 90 s interval); it does
+    # no GPU work, and only reports: it never restarts the engine in the middle of an edit.
+    # No /dev/accel/accel0: Qwen4 doesn't use the NPU, and Gufo warns heavy GPU+NPU work can hang Strix Halo.
+    podman run -d --pod "$POD" --name lw-gufo --user 0 "${GPU[@]}" \
+        --restart on-failure:3 \
+        --health-cmd 'curl -fsS -m 10 http://127.0.0.1:8091/ready' --health-start-period 300s \
+        --health-interval 90s --health-timeout 15s --health-retries 3 \
+        -v "$LW_MODELS:/models:ro" -e GUFO_MODELS_DIR=/models \
+        "$GUFO_IMAGE" gufo serve --host 127.0.0.1 --port 8091 llm --model "/models/$GGUF" "${SPEC_ARGS[@]}" \
+        --stall-timeout-ms "${LW_STALL_MS:-120000}" ${LW_GUFO_ARGS:-}
+    GGML=()
+    if [[ -n "${LW_GGML:-}" ]]; then GGML=(-v "$LW_GGML:/opt/lib/libggml-base.so:ro" -e PESOS_GGML=/opt/lib/libggml-base.so); fi
+    # Panel: root inside the rootless user namespace (= you on the host), with ptrace for
+    # /proc/<pid>/mem and gdb, and NET_ADMIN for its iptables rule. The model files are
+    # mounted at the same path as in the Gufo container, because the panel reads the path
+    # from Gufo's command line.
+    podman run -d --pod "$POD" --name lw-panel \
+        --cap-add SYS_PTRACE --cap-add NET_ADMIN --cap-add NET_RAW --security-opt label=disable \
+        -v "$REPO:/opt/live-weights" -v "$LW_MODELS:/models:ro" -v lw-state:/etc/pesos-vivo \
+        -e PESOS_REDES="$LW_NETS" -e PESOS_LOCAIS="$LW_LOCAIS" "${GGML[@]}" \
+        "$PANEL_IMAGE"
+    echo "Started. Loading the model takes a few minutes: $0 logs gufo"
+    echo "Panel (view-only): http://$(hostname -I | awk '{print $1}'):$LW_PORT/ from $LW_VIEW_NETS, or http://127.0.0.1:$LW_PORT/ here"
+    ;;
+down)
+    podman pod rm -f "$POD"
+    ;;
+logs)
+    podman logs -f "lw-${2:-panel}"
+    ;;
+status)
+    podman pod ps --filter name="$POD"; podman ps --pod --filter pod="$POD"
+    podman healthcheck run lw-gufo >/dev/null 2>&1 && echo "gufo /ready: ready" || echo "gufo /ready: not ready (loading, or down)"
+    ;;
+*)
+    sed -n 2,25p "$0"; exit 1
+    ;;
+esac

@@ -33,6 +33,7 @@ REGRA = ['OUTPUT', '-o', 'lo', '-p', 'tcp', '--dport', str(PORTA_MODELO), '--syn
          '-m', 'comment', '--comment', 'pesos-janela', '-j', 'REJECT', '--reject-with', 'tcp-reset']
 JAN = {'fechada': False, 'desde': None, 'motivo': '', 'trava': threading.Lock()}
 LOCAIS = set()
+LOCAIS_REDES = []          # networks from PESOS_LOCAIS: count as this machine too
 SES = {}                                 # cage session in progress (one at a time)
 
 # what the cage may ask of the weights server
@@ -124,7 +125,7 @@ def _chave():
 
 def autoriza(nome, q, ip, cabecalhos):
     """None if allowed; otherwise the refusal text. Requests that arrive through the gate do not pass through here."""
-    dono = cabecalhos.get('X-Pesos-Dono') == _chave() or ip not in LOCAIS
+    dono = cabecalhos.get('X-Pesos-Dono') == _chave() or (ip not in LOCAIS and not any(ipaddress.ip_address(ip) in r for r in LOCAIS_REDES))
     if dono:
         return None
     if nome in SRV.SO_DONO or nome in SO_DONO_A_MAIS:
@@ -475,6 +476,10 @@ def ligar(srv):
     LOCAIS.update({'127.0.0.1', '::1'})
     for ip in subprocess.run(['hostname', '-I'], capture_output=True, text=True).stdout.split():
         LOCAIS.add(ip)
+    # Extra addresses or networks that count as this machine (look, never edit), e.g. the
+    # address a container network gives connections from its own host, or a LAN that may
+    # watch but not edit.
+    LOCAIS_REDES.extend(ipaddress.ip_network(r, strict=False) for r in os.environ.get('PESOS_LOCAIS', '').split(',') if r)
     if not os.path.exists(CHAVE_ARQ):
         os.makedirs(os.path.dirname(CHAVE_ARQ), exist_ok=True)
         fd = os.open(CHAVE_ARQ, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

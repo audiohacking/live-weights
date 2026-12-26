@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Minimal systemd-run stand-in for the live-weights container.
+
+Handles what tabs.py uses: --pipe --wait --collect -q --unit NAME --setenv=K=V
+-p WorkingDirectory=DIR (other -p properties are ignored: no cgroup limits here).
+With --wait it execs the command in place, so the caller's terminate() still
+reaches it. Without --wait it starts the command detached and records its pid
+under /run/lw-units/NAME.pid for the systemctl shim.
+"""
+import os, sys
+
+args, wait, unit, cwd, env = sys.argv[1:], False, None, None, {}
+while args and args[0].startswith('-'):
+    a = args.pop(0)
+    if a == '--wait':
+        wait = True
+    elif a in ('--pipe', '--collect', '-q', '--quiet', '-P', '-G'):
+        pass
+    elif a == '--unit':
+        unit = args.pop(0)
+    elif a.startswith('--unit='):
+        unit = a.split('=', 1)[1]
+    elif a.startswith('--setenv='):
+        k, v = a.split('=', 1)[1].split('=', 1)
+        env[k] = v
+    elif a in ('-p', '--property'):
+        k, _, v = args.pop(0).partition('=')
+        if k == 'WorkingDirectory':
+            cwd = v
+    elif a == '--':
+        break
+    else:
+        sys.exit(f'systemd-run shim: unsupported option {a}')
+if not args:
+    sys.exit('systemd-run shim: no command')
+if unit and unit.startswith('pesos-gaiola'):
+    sys.exit('systemd-run shim: the Agent sandbox needs real systemd and is not supported in the container')
+os.environ.update(env)
+if cwd:
+    os.chdir(cwd)
+if wait or not unit:
+    os.execvp(args[0], args)
+os.makedirs('/run/lw-units', exist_ok=True)
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    fd = os.open('/tmp/lw-unit-' + unit + '.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.dup2(fd, 1); os.dup2(fd, 2)
+    os.execvp(args[0], args)
+with open(f'/run/lw-units/{unit}.pid', 'w') as f:
+    f.write(str(pid))
