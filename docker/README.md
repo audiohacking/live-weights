@@ -20,15 +20,12 @@ live-weights needs a **GGUF** loaded by Gufo. MLX/safetensors checkpoints (such 
 
 | `LW_QUANT` | Shards | Size | |
 |---|---|---|---|
-| `UD-Q8_K_XL` (default) | 2 | 62.3 GB | **Byte for byte the file Gufo 0.42 pins** for its `qwen4-35b-a3b-q8` model (same SHA-256). 912 tensors: Q8_0, BF16, F32, F16, all writable without llama.cpp |
+| `UD-Q8_K_XL` (default) | 2 | 62.3 GB | **Byte for byte the file Gufo 0.42 pins** for its `qwen4-35b-a3b-q8` model (same SHA-256). 912 tensors: Q8_0, BF16, F32, F16. Gufo holds many BF16 ones as F16; the panel handles that (see below). Only located tensors can be edited: 340 of 912 after the first map |
 | `Q8_0` | 2 | 60.0 GB | Plain Q8_0, also 912 tensors. Not in Gufo's list |
 
 Neither is the file behind the main README's numbers. That one has 882 tensors, which matches `ggml-org/Qwen4-35B-A3B-GGUF` Q8_0, so counts like "412 of 882 editable" will differ here. The UD file also carries Qwen4's own MTP block (used only with `LW_SPEC=mtp`).
 
 Files go in `LW_MODELS/LW_QUANT/` (default `~/models/gufo/UD-Q8_K_XL/`), mounted read-only at `/models`. `install` downloads and resumes. `verify` checks every shard's size and SHA-256 against the pinned values and writes a stamp. `up` refuses to start without a valid stamp, so a truncated or corrupt shard never reaches the GPU. If you copy the shards in by hand, put them at those paths and run `verify`.
-
-> [!IMPORTANT]
-> **For Pulse and the self-edit, use `LW_QUANT=Q8_0`.** In the UD file, `attn_output`, `ssm_out` and `ffn_down_shexp` (the matrices Pulse edits) are BF16. Gufo converts BF16 to F16 at load, so the panel, which matches a tensor by its bytes from the file, finds none of them. The Q8_0 file stores them as Q8_0, which Gufo keeps as is. Step by step: [SELF-EDIT-GUIDE.md](SELF-EDIT-GUIDE.md).
 
 ## Run
 
@@ -124,6 +121,7 @@ Checked against Gufo 0.42's docs and gufo-org/toolboxes (host-configuration.md, 
 - **gdb across containers.** `docker/gdb` adds `set sysroot /proc/PID/root`, so gdb reads Gufo's binary through `/proc` and doesn't try to enter its mount namespace. libthread_db from the engine image is not loaded, so gdb warns that thread debugging is unavailable. Breakpoints and symbols still work.
 - **gdb is let go with SIGINT, not SIGTERM** (`soltar_gdb` in `live_weights.py`, used by `layer_reader.py` and the server's router finder). Debian 12's gdb 13.1 exits on SIGTERM without taking its breakpoints out; Gufo then dies (`traps: ... trap int3` in the kernel log) on its next answer, and the panel shows `BrokenPipeError`. With SIGINT the engine stops under gdb, the script's `continue` returns and gdb detaches cleanly. Measured on Gufo 0.42: bytes at all three breakpoints back to the original, Gufo keeps running.
 - **Layer count without the MTP block.** The UD file's `block_count` is 41: 40 layers plus Qwen4's MTP block (`blk.40.nextn.*`, `nextn_predict_layers = 1`), which the engine only runs to draft. Upstream counted 41, so Trace threw away every reading ("the model was busy with another request and the reading failed") and Skip-layer/Map would offer a layer that never runs. `pv.camadas_modelo` and `layer_reader.Lente` now leave MTP blocks out (Lente's cache file is now `.v2.json`). Measured: the spy sees all 40 layers, with and without DFlash2 drafting.
+- **BF16 tensors that Gufo holds as F16.** Gufo converts many BF16 tensors to F16 at load (both 2 bytes per number, same offsets). In the UD file these include `attn_output`, `ssm_out` and `ffn_down_shexp`, the matrices Pulse edits, so upstream found none of them (0 of 82). The panel now also looks for BF16 tensors in their F16 form (`marcar_f16`, `amostra_disco` in `live_weights.py`), and every read of the file's bytes (match, read, diff, restore, save an edit) converts them the same way. Measured on Gufo 0.42: 200 tensors located this way, all equal byte for byte to numpy's conversion over the whole tensor; a scale-and-restore on `blk.20.ssm_out.weight` leaves 0 bytes different from the file; a Pulse case and measurement ran. A few BF16 tensors stay BF16 in Gufo (`ple_key`, `ple_value`, most `indexer.q_proj`) and are matched as before.
 - **`answer_edit/vocab.json`** (the token list the Answer edit tab needs) is written by `lw.sh up` from the GGUF when missing; upstream only `examples/answer-swap/probe.py` writes one. `answer_edit/` is per model: delete it after switching to a model with another tokenizer.
 - **Debugger tab:** needs a patched Gufo build (`engine/gufo-debugger`). The stock image doesn't have it.
 - The owner key lives in the podman volume `lw-state`. Results (`pulse/`, `trace/cache/`, `edicoes/`...) are written into this checkout, owned by your user.

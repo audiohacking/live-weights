@@ -224,7 +224,27 @@ def mapas_gpu(pid):
     return saida
 
 
+def _bf16_a_f16(b):
+    """BF16 -> F16, element by element, rounded to nearest even: the same bytes Gufo makes (measured on whole tensors)."""
+    u = np.frombuffer(b, '<u2').astype(np.uint32) << 16
+    return u.view(np.float32).astype(np.float16).tobytes()
+
+
+def marcar_f16(t):
+    """The engine holds this BF16 tensor as F16 (Gufo does it at load for many of them). Both take 2 bytes per number,
+    so offsets do not change; the file's bytes are converted when read (amostra_disco), and edits use the F16 type."""
+    t.update(tipo='F16', tipo_arq='BF16', de_bf16=True)
+    return t
+
+
 def amostra_disco(t, pos, n):
+    """Bytes pos..pos+n of the tensor as the engine holds them: as in the file, or converted when the engine keeps a BF16 tensor as F16."""
+    if t.get('de_bf16'):
+        a = pos - pos % 2
+        with open(t['arq'], 'rb') as f:
+            f.seek(t['pos'] + a)
+            b = f.read(pos + n - a + (pos + n) % 2)
+        return _bf16_a_f16(b)[pos - a:pos - a + n]
     with open(t['arq'], 'rb') as f:
         f.seek(t['pos'] + pos)
         return f.read(n)
@@ -436,17 +456,27 @@ class Sessao:
         if nova or est.get('carregando'):
             pronto = motor_pronto(self.pid, self.porta, self.inicio)   # before mapping
             ende = localizar(self.pid, self.mem, self.tensores)
+            f16 = []
+            if self.motor == 'gufo':
+                # Gufo loads many BF16 tensors as F16 (same size): look for the ones not found as in the file in that form
+                usados = set(ende.values())
+                conv = {n: marcar_f16(dict(t)) for n, t in self.tensores.items() if t['tipo'] == 'BF16' and n not in ende}
+                for n, e in localizar(self.pid, self.mem, conv).items():
+                    if e not in usados:
+                        ende[n] = e
+                        f16.append(n)
             if self.motor == 'llama':
                 ende.update(localizar_dentro(self.pid, self.mem, self.tensores, ende))
                 for n, e in localizar_arquivo(self.pid, self.tensores).items():
                     ende.setdefault(n, e)
             if nova:
                 # fresh model load: addresses changed and nothing is edited
-                est = {'inicio': self.inicio, 'modelo': self.modelo, 'editados': {}, 'ende': ende}
+                est = {'inicio': self.inicio, 'modelo': self.modelo, 'editados': {}, 'ende': ende, 'de_bf16': f16}
             else:
                 # map taken while the model was still loading: add what showed up later (addresses already found do not change)
                 for n, e in ende.items():
                     est['ende'].setdefault(n, e)
+                est['de_bf16'] = sorted(set(est.get('de_bf16', [])) | {n for n in f16 if est['ende'][n] == ende[n]})
             # the engine answers on its port before it finishes loading: the map only counts after two equal looks in a row
             visto = [len(est['ende']), sum(1 for l in open(f'/proc/{self.pid}/maps') if '/dev/dri/' in l)]
             ant = est.get('carregando') or {}
@@ -456,6 +486,9 @@ class Sessao:
             else:
                 est['carregando'] = {'visto': visto, 'iguais': iguais}
             self.salvar(est)
+        for n in est.get('de_bf16', []):
+            if self.tensores.get(n, {}).get('tipo') == 'BF16':
+                marcar_f16(self.tensores[n])
         self.est = est
         self.ende = est['ende']
 
@@ -683,10 +716,8 @@ def localizar_pequenos(s, progresso=None):
 
 def restaurar(s, nome):
     t, end = s.tensor(nome)
-    with open(t['arq'], 'rb') as f:
-        f.seek(t['pos'])
-        for p in range(0, t['bytes'], 64 << 20):
-            s.mem.gravar(end + p, f.read(min(64 << 20, t['bytes'] - p)))
+    for p in range(0, t['bytes'], 64 << 20):
+        s.mem.gravar(end + p, amostra_disco(t, p, min(64 << 20, t['bytes'] - p)))
     s.est['editados'].pop(nome, None)
     s.salvar()
 
@@ -751,13 +782,11 @@ def cmd_escala(a):
 def difere(s, nome):
     t, end = s.tensor(nome)
     dif = 0
-    with open(t['arq'], 'rb') as f:
-        f.seek(t['pos'])
-        for p in range(0, t['bytes'], 64 << 20):
-            n = min(64 << 20, t['bytes'] - p)
-            m, d = s.mem.ler(end + p, n), f.read(n)
-            if m != d:
-                dif += int((np.frombuffer(m, 'u1') != np.frombuffer(d, 'u1')).sum())
+    for p in range(0, t['bytes'], 64 << 20):
+        n = min(64 << 20, t['bytes'] - p)
+        m, d = s.mem.ler(end + p, n), amostra_disco(t, p, n)
+        if m != d:
+            dif += int((np.frombuffer(m, 'u1') != np.frombuffer(d, 'u1')).sum())
     return dif
 
 
@@ -783,10 +812,8 @@ def cmd_restaurar(a):
     nomes = list(s.est['editados']) if a.tensor == 'tudo' else [a.tensor]
     for n in nomes:
         t, end = s.tensor(n)
-        with open(t['arq'], 'rb') as f:
-            f.seek(t['pos'])
-            for p in range(0, t['bytes'], 64 << 20):
-                s.mem.gravar(end + p, f.read(min(64 << 20, t['bytes'] - p)))
+        for p in range(0, t['bytes'], 64 << 20):
+            s.mem.gravar(end + p, amostra_disco(t, p, min(64 << 20, t['bytes'] - p)))
         resto = difere(s, n)
         s.est['editados'].pop(n, None)
         s.salvar()

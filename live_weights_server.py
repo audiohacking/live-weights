@@ -262,11 +262,10 @@ def a_salvar(s, q):
         for i, (nome, notas) in enumerate(s.est['editados'].items()):
             t, end = s.tensor(nome)
             comp = zlib.compressobj(1)
-            with z.open(f't{i}', 'w', force_zip64=True) as saida, open(t['arq'], 'rb') as f:
-                f.seek(t['pos'])
+            with z.open(f't{i}', 'w', force_zip64=True) as saida:
                 for p0 in range(0, t['bytes'], 32 << 20):
                     n = min(32 << 20, t['bytes'] - p0)
-                    x = np.bitwise_xor(np.frombuffer(s.mem.ler(end + p0, n), 'u1'), np.frombuffer(f.read(n), 'u1'))
+                    x = np.bitwise_xor(np.frombuffer(s.mem.ler(end + p0, n), 'u1'), np.frombuffer(pv.amostra_disco(t, p0, n), 'u1'))
                     saida.write(comp.compress(x.tobytes()))
                 saida.write(comp.flush())
             man['tensores'].append({'nome': nome, 'bytes': t['bytes'], 'tipo': t['tipo'], 'arquivo': f't{i}', 'notas': notas[-3:]})

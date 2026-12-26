@@ -2122,13 +2122,11 @@ class ModeloPainel:
 
     def conferir(self, alvo, zero):
         t, end = self.s.tensor(alvo)
-        with open(t['arq'], 'rb') as f:
-            f.seek(t['pos'])
-            for p in range(0, t['bytes'], 8 << 20):
-                n = min(8 << 20, t['bytes'] - p)
-                esperado = bytes(n) if zero else f.read(n)
-                if len(esperado) != n or self.s.mem.ler(end+p, n) != esperado:
-                    raise ValueError(f'Read-back failed: {alvo}, byte {p}')
+        for p in range(0, t['bytes'], 8 << 20):
+            n = min(8 << 20, t['bytes'] - p)
+            esperado = bytes(n) if zero else pv.amostra_disco(t, p, n)
+            if len(esperado) != n or self.s.mem.ler(end+p, n) != esperado:
+                raise ValueError(f'Read-back failed: {alvo}, byte {p}')
 
     def zerar(self, alvo):
         self.s.marcar(alvo, 'teste de nomes por regras')

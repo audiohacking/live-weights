@@ -7,22 +7,12 @@ A step-by-step guide to repeat the README's self-edit (`examples/self-edit`) in 
 
 Both use the same machinery: the Pulse routes measure an edit, write it into the weights for the measurement only, and put the originals back.
 
-## 0. Use the Q8_0 file, not UD-Q8_K_XL
+## 0. Check that Pulse can reach its matrices
 
-Pulse edits three matrices in each layer: `attn_output`, `ssm_out` and `ffn_down_shexp`. In the UD file all three are **BF16**, and Gufo turns BF16 into F16 when it loads. The panel finds a tensor by matching its bytes from the file, so it finds none of them (0 of 82), and Pulse has nothing to edit. Measured: the F16 copy of `blk.20.ffn_down_shexp.weight` is in GPU memory, and its BF16 bytes are not.
-
-Unsloth's plain Q8_0 file stores those three as Q8_0, which Gufo keeps byte for byte, like the expert tensors it already matches. Shard 2 is the same file in both, so only shard 1 (38.2 GB) is downloaded; `install` hard-links shard 2.
+Pulse edits three matrices in each layer: `attn_output`, `ssm_out` and `ffn_down_shexp`. In our UD file they are BF16, which Gufo holds as F16; the panel finds them in that form (see "BF16 tensors that Gufo holds as F16" in [README.md](README.md)). After `up`, ask the panel once and check that all three show `N/N` minus the MTP block (`attn_output 10/11`, `ffn_down_shexp 40/41`, `ssm_out 30/30`):
 
 ```sh
-LW_QUANT=Q8_0 docker/lw.sh install          # ~1 h at 11 MB/s
-LW_QUANT=Q8_0 docker/lw.sh verify
-docker/lw.sh down
-LW_QUANT=Q8_0 LW_VIEW_NETS=all LW_EDIT=1 docker/lw.sh up
-```
-
-Check that Pulse's matrices are found (all three should be `N/N`):
-
-```sh
+curl -s http://127.0.0.1:8198/api/estado > /dev/null    # first look maps the memory
 curl -s http://127.0.0.1:8198/api/tensores | python3 -c "
 import json,sys,re,collections
 f,g=collections.Counter(),collections.Counter()
@@ -31,6 +21,8 @@ for n,t,d,b,a,*_ in json.load(sys.stdin)['tensores']:
     if k in ('attn_output.weight','ssm_out.weight','ffn_down_shexp.weight'): f[k]+=1; g[k]+=a is not None
 print({k:f'{g[k]}/{f[k]}' for k in f})"
 ```
+
+If they show 0, the panel's map has not settled yet (it waits for two equal looks while Gufo is idle): leave Gufo idle for a few seconds and ask again.
 
 While a case runs, use the model for nothing else. Pulse and Trace throw away a reading when another request slips in, and the model port is closed to other programs while an edit is on.
 
@@ -148,7 +140,7 @@ Use the same bar as the README:
 
 | | README | Here |
 |---|---|---|
-| Model file | ggml-org Q8_0, 882 tensors | unsloth Q8_0, 912 tensors (includes the MTP block, left out of the layer count) |
+| Model file | ggml-org Q8_0, 882 tensors | unsloth UD-Q8_K_XL, 912 tensors: the MTP block (left out of the layer count) and BF16 matrices that Gufo holds as F16 (Pulse edits them in that form) |
 | Drafting | none | DFlash2 by default. The one-word steps of the measurements don't draft. Use `LW_SPEC=off` to rule it out |
 | Who picks the question | the model, within a subject | you (`PULSE_QUESTION`), or the model as in the README |
 | Check questions | 24 fixed, on China | yours (`CHECK_QUESTIONS`) |
