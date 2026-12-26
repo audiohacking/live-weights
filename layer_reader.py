@@ -54,7 +54,7 @@ def _resumo(arq):
     """Vocabulary and output tensors of the GGUF. Reading them takes a while the first time, so they are kept."""
     import gguf
     st = os.stat(arq)
-    g = os.path.join(PASTA, 'cache', f'{os.path.basename(arq)}.{st.st_size}.{int(st.st_mtime)}.json')
+    g = os.path.join(PASTA, 'cache', f'{os.path.basename(arq)}.{st.st_size}.{int(st.st_mtime)}.v2.json')   # v2: layers without the MTP blocks
     if os.path.exists(g):
         return json.load(open(g, encoding='utf-8'))
     f = {'saida': {}}
@@ -62,7 +62,9 @@ def _resumo(arq):
         r = gguf.GGUFReader(a)
         if 'voc' not in f:
             f.update(voc=r.fields['tokenizer.ggml.tokens'].contents(), tipo=r.fields['tokenizer.ggml.model'].contents(),
-                     camadas=next(x.contents() for n, x in r.fields.items() if n.endswith('.block_count')))
+                     # block_count includes the MTP (nextn) blocks some GGUFs carry (unsloth UD: 41 = 40 + 1); the engine runs them only to draft
+                     camadas=next(x.contents() for n, x in r.fields.items() if n.endswith('.block_count'))
+                     - next((x.contents() for n, x in r.fields.items() if n.endswith('.nextn_predict_layers')), 0))
         for t in r.tensors:
             if t.name.startswith(('output', 'token_embd.weight')):
                 f['saida'][t.name] = [a, int(t.tensor_type), int(t.data_offset), list(t.data.shape), t.data.dtype.str]
@@ -175,9 +177,7 @@ def achar(pid, inicio):
         time.sleep(1)
         post('/completion', {'prompt': 'The water runs to the', 'n_predict': 2, 'temperature': 0, 'cache_prompt': False})
     finally:
-        if g.poll() is None:
-            g.terminate()                       # SIGTERM: gdb lets the engine go
-            g.wait(20)
+        pv.soltar_gdb(g)
     t.join(5)
     r = dict(le_rota(''.join(linhas)), pid=pid, inicio=str(inicio))
     json.dump(r, open(guarda, 'w'))

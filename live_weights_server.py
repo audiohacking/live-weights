@@ -682,9 +682,7 @@ def achar_rota(s):
         _pedir('hi', 1)
         g.wait(30)
     finally:
-        if g.poll() is None:
-            g.terminate()      # SIGTERM: gdb releases the process and removes the breakpoint
-            g.wait(20)
+        pv.soltar_gdb(g)
     t.join(5)
     if not achado or not 0 < achado['k'] <= 64 or achado['exp'] <= 0:
         pv.fim('Could not find the expert router in this engine/model.')
@@ -729,7 +727,7 @@ def a_perguntar(_, q):
         s = sessao()
         rota = achar_rota(s) if s.motor == 'gufo' else None
         pid = s.pid
-        camadas = 1 + max(int(n.split('.')[1]) for n in s.tensores if n.startswith('blk.'))
+        camadas = pv.camadas_modelo(s.tensores)
     t0 = time.time()
     if rota is None:
         d = _pedir(q['texto'], int(q.get('max_tokens', 160)))

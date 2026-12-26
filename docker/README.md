@@ -40,14 +40,24 @@ docker/lw.sh logs gufo                   # wait for the model to load
 
 Then open `http://<strix-ip>:8198/` from any computer in `LW_VIEW_NETS` (default `192.168.188.0/24`, the wired LAN), or `http://127.0.0.1:8198/` on the Strix. `docker/lw.sh down` removes the pod. Every edit lives only in GPU memory, so `down` also undoes them.
 
-## View-only
+## Who may edit
+
+Default is view-only (below). To test freely, start with editing allowed and every address let in:
+
+```sh
+LW_VIEW_NETS=all LW_EDIT=1 docker/lw.sh up
+```
+
+With `LW_EDIT=1`, `PESOS_LOCAIS` is left empty, which is upstream's behaviour: every allowed client except the Strix itself may edit, with no password. On the Strix, `http://127.0.0.1:8198/` still needs the owner key (upstream rule); `http://<strix-ip>:8198/` arrives as `169.254.1.2` and may edit.
+
+### View-only (default)
 
 Upstream, `PESOS_REDES` decides both who can open the panel and who can edit: every address on it that isn't "this machine" may edit, with no password. For now nobody should change the weights, so `lw.sh` lists **every allowed address in `PESOS_LOCAIS` too**. The panel then treats all of them as "this machine", which may look and ask the model questions but is refused every owner-only route. Each tab adds its writing routes to that list (`SO_DONO` in `live_weights_server.py` and `tabs.py`).
 
 - Allowed to connect: `127.0.0.0/8`, `169.254.1.2` (how rootless podman shows the Strix's own browser) and `LW_VIEW_NETS`. Anyone else gets 403.
 - `PESOS_LOCAIS` is a small addition to `sandbox.py`: it takes addresses or networks. Without it the upstream panel can't do view-only for a LAN, and `preflight` fails if it's missing.
 - **Owner-only also covers some tools that only read,** such as starting Pulse, State map measurements and Trace comparisons. In view-only mode they're refused too.
-- Still able to write: anything with the owner key (`lw-state` volume, root inside the panel container only), and anyone who can `podman exec` as your user. Allowing edits from the LAN later should be a deliberate change to `docker/lw.sh`, not a setting.
+- Still able to write: anything with the owner key (`lw-state` volume, root inside the panel container only), and anyone who can `podman exec` as your user. Allowing edits is `LW_EDIT=1`, chosen at `up`.
 
 ## Performance
 
@@ -109,6 +119,9 @@ Checked against Gufo 0.42's docs and gufo-org/toolboxes (host-configuration.md, 
 
 - **No systemd in the container.** `docker/systemd-run` and `docker/systemctl` are small shims for the Pulse and Trace helpers. They run the helpers without the MemoryMax/CPUQuota limits. **The Agent sandbox tab is refused**: its cage relies on systemd and must not be faked.
 - **gdb across containers.** `docker/gdb` adds `set sysroot /proc/PID/root`, so gdb reads Gufo's binary through `/proc` and doesn't try to enter its mount namespace. libthread_db from the engine image is not loaded, so gdb warns that thread debugging is unavailable. Breakpoints and symbols still work.
+- **gdb is let go with SIGINT, not SIGTERM** (`soltar_gdb` in `live_weights.py`, used by `layer_reader.py` and the server's router finder). Debian 12's gdb 13.1 exits on SIGTERM without taking its breakpoints out; Gufo then dies (`traps: ... trap int3` in the kernel log) on its next answer, and the panel shows `BrokenPipeError`. With SIGINT the engine stops under gdb, the script's `continue` returns and gdb detaches cleanly. Measured on Gufo 0.42: bytes at all three breakpoints back to the original, Gufo keeps running.
+- **Layer count without the MTP block.** The UD file's `block_count` is 41: 40 layers plus Qwen4's MTP block (`blk.40.nextn.*`, `nextn_predict_layers = 1`), which the engine only runs to draft. Upstream counted 41, so Trace threw away every reading ("the model was busy with another request and the reading failed") and Skip-layer/Map would offer a layer that never runs. `pv.camadas_modelo` and `layer_reader.Lente` now leave MTP blocks out (Lente's cache file is now `.v2.json`). Measured: the spy sees all 40 layers, with and without DFlash2 drafting.
+- **`answer_edit/vocab.json`** (the token list the Answer edit tab needs) is written by `lw.sh up` from the GGUF when missing; upstream only `examples/answer-swap/probe.py` writes one. `answer_edit/` is per model: delete it after switching to a model with another tokenizer.
 - **Debugger tab:** needs a patched Gufo build (`engine/gufo-debugger`). The stock image doesn't have it.
 - The owner key lives in the podman volume `lw-state`. Results (`pulse/`, `trace/cache/`, `edicoes/`...) are written into this checkout, owned by your user.
 
@@ -121,6 +134,7 @@ Checked against Gufo 0.42's docs and gufo-org/toolboxes (host-configuration.md, 
 | `LW_SPEC` | `dflash2` | `dflash2`, `mtp` or `off` |
 | `LW_GUFO_ARGS` | none | Extra `gufo serve llm` arguments, e.g. `--context 32768` |
 | `LW_PORT` | `8198` | Host port |
-| `LW_VIEW_NETS` | `192.168.188.0/24` | Networks that may open the panel, view-only |
+| `LW_VIEW_NETS` | `192.168.188.0/24` | Networks that may open the panel; `all` = any address |
+| `LW_EDIT` | `0` | `1`: clients in `LW_VIEW_NETS` may also edit |
 | `LW_GGML` | none | Host path of `libggml-base.so` for K-quant edits |
 | `HF_TOKEN` | none | Sent to Hugging Face by `install`, if set |

@@ -15,14 +15,16 @@
 #   LW_SPEC       dflash2 (default), mtp or off: Gufo's speculative decoding, see docker/README.md
 #   LW_MODELS     host folder holding the model files       (default: ~/models/gufo)
 #   LW_PORT       host port for the panel                   (default: 8198)
-#   LW_VIEW_NETS  networks that may open the panel, view-only (default: 192.168.188.0/24, the wired LAN)
+#   LW_VIEW_NETS  networks that may open the panel (default: 192.168.188.0/24, the wired LAN); "all" = any address
+#   LW_EDIT       1 = clients in LW_VIEW_NETS may also edit (default 0: view-only). This machine
+#                 itself always needs the owner key to edit (upstream rule)
 #   LW_GGML       host path to llama.cpp libggml-base.so, only for K-quant edits (optional)
 #   LW_GUFO_ARGS  extra arguments for `gufo serve llm`, e.g. "--context 32768" (optional)
 #   LW_STALL_MS   Gufo exits (and is restarted) after this long with no progress (default 120000; 0 = off)
 #
-# View-only: every address allowed to connect (PESOS_REDES) is also listed as "this machine"
-# (PESOS_LOCAIS), which the panel lets look but never edit. Nobody edits through the UI.
-# Allowing edits later is a deliberate change to this script, not a setting.
+# View-only (default): every address allowed to connect (PESOS_REDES) is also listed as "this
+# machine" (PESOS_LOCAIS), which the panel lets look but never edit. LW_EDIT=1 leaves PESOS_LOCAIS
+# empty, so every allowed client except this machine may edit (upstream's behaviour).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -34,8 +36,16 @@ LW_SPEC="${LW_SPEC:-dflash2}"
 # Rootless podman (pasta) shows connections from the host as coming from 169.254.1.2.
 HOST_SEEN_AS=169.254.1.2
 LW_VIEW_NETS="${LW_VIEW_NETS:-192.168.188.0/24}"
+[[ "$LW_VIEW_NETS" == all ]] && LW_VIEW_NETS="0.0.0.0/0,::/0"
+LW_EDIT="${LW_EDIT:-0}"
 LW_NETS="127.0.0.0/8,$HOST_SEEN_AS/32,$LW_VIEW_NETS"   # PESOS_REDES: who may connect at all
-LW_LOCAIS="$LW_NETS"                                   # PESOS_LOCAIS: the same set, so none of them may edit
+if [[ "$LW_EDIT" == 1 ]]; then
+    LW_LOCAIS=""                                       # PESOS_LOCAIS empty: every client in LW_NETS but this machine may edit
+    ACCESS="editable"
+else
+    LW_LOCAIS="$LW_NETS"                               # PESOS_LOCAIS: the same set, so none of them may edit
+    ACCESS="view-only"
+fi
 LW_PORT="${LW_PORT:-8198}"
 POD=live-weights
 GPU=(--device /dev/kfd --device /dev/dri --group-add keep-groups --ulimit memlock=-1:-1 --security-opt label=disable)
@@ -136,7 +146,8 @@ preflight)
     [[ $prof == performance ]] && say ok "power profile performance" || say warn "power profile $prof (Gufo's host guide recommends a throughput-performance profile for sustained inference: powerprofilesctl set performance)"
     vram=$(cat /sys/class/drm/card*/device/mem_info_vram_total 2>/dev/null | sort -n | tail -1)
     (( ${vram:-0} <= 536870912 )) && say ok "BIOS VRAM carve-out 512 MiB" || say warn "BIOS VRAM carve-out $((vram / 1024**2)) MiB; Gufo recommends the 512 MiB minimum (BIOS setting)"
-    grep -q LOCAIS_REDES "$REPO/sandbox.py" && say ok "view-only for $LW_NETS" \
+    [[ "$LW_EDIT" == 1 ]] && say warn "LW_EDIT=1: every client in $LW_NETS may edit the weights" \
+        || { grep -q LOCAIS_REDES "$REPO/sandbox.py" && say ok "view-only for $LW_NETS"; } \
         || say FAIL "sandbox.py does not read PESOS_LOCAIS networks: viewers would be able to edit"
     cmdline=$(cat /proc/cmdline)
     [[ $cmdline == *amdgpu.gttsize=* ]] && say ok "amdgpu.gttsize set" \
@@ -182,8 +193,20 @@ up)
         -v "$REPO:/opt/live-weights" -v "$LW_MODELS:/models:ro" -v lw-state:/etc/pesos-vivo \
         -e PESOS_REDES="$LW_NETS" -e PESOS_LOCAIS="$LW_LOCAIS" "${GGML[@]}" \
         "$PANEL_IMAGE"
+    # The Answer edit tab needs the model's token list in answer_edit/vocab.json and nothing in the
+    # panel writes it (only examples/answer-swap/probe.py does). Same recipe, from the GGUF.
+    # answer_edit/ is per model: remove it after changing LW_QUANT to another tokenizer.
+    if [[ ! -s "$REPO/answer_edit/vocab.json" ]]; then
+        podman exec lw-panel python -c '
+import json, os, sys
+from gguf import GGUFReader
+f = GGUFReader(sys.argv[1]).fields["tokenizer.ggml.tokens"]
+os.makedirs("answer_edit", exist_ok=True)
+json.dump([bytes(f.parts[i]).decode("utf-8", "replace") for i in f.data], open("answer_edit/vocab.json", "w"))
+' "/models/$GGUF" && echo "Wrote answer_edit/vocab.json (token list for the Answer edit tab)"
+    fi
     echo "Started. Loading the model takes a few minutes: $0 logs gufo"
-    echo "Panel (view-only): http://$(hostname -I | awk '{print $1}'):$LW_PORT/ from $LW_VIEW_NETS, or http://127.0.0.1:$LW_PORT/ here"
+    echo "Panel ($ACCESS): http://$(hostname -I | awk '{print $1}'):$LW_PORT/ from $LW_VIEW_NETS, or http://127.0.0.1:$LW_PORT/ here"
     ;;
 down)
     podman pod rm -f "$POD"
@@ -196,6 +219,6 @@ status)
     podman healthcheck run lw-gufo >/dev/null 2>&1 && echo "gufo /ready: ready" || echo "gufo /ready: not ready (loading, or down)"
     ;;
 *)
-    sed -n 2,25p "$0"; exit 1
+    sed -n 2,27p "$0"; exit 1
     ;;
 esac

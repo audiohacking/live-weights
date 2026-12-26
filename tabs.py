@@ -1061,7 +1061,7 @@ def _rodar_camadas(so=None, tudo=False, n=4):
         if s.est['editados']:
             pv.fim('There are edited weights (a swap that is on, or another edit). Restore first: the test needs the original model.')
         tens, ende = dict(s.tensores), set(s.ende)
-    total = 1 + max(int(x.split('.')[1]) for x in tens if x.startswith('blk.'))
+    total = pv.camadas_modelo(tens)
     d = _tensor_names_carrega()
     cam = d.setdefault('camadas', {})
     fila = [L for L in (so if so else range(total)) if 0 <= L < total and cam.get(str(L), {}).get('por') != 'humano']

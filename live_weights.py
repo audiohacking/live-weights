@@ -22,6 +22,7 @@ import json
 import math
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -351,6 +352,28 @@ def listar_processos():
             modo = 'no visible weights'
         saida.append({'pid': int(p), 'motor': motor, 'porta': porta, 'modelo': os.path.basename(modelo), 'modo': modo})
     return saida
+
+
+def camadas_modelo(tensores):
+    """Layers the model runs. MTP blocks (blk.N.nextn.*, e.g. the 41st block of unsloth's Qwen4 UD files) are left out:
+    the engine runs them only to draft, never in an answer."""
+    mtp = {n.split('.')[1] for n in tensores if n.startswith('blk.') and '.nextn.' in n}
+    return 1 + max(int(n.split('.')[1]) for n in tensores if n.startswith('blk.') and n.split('.')[1] not in mtp)
+
+
+def soltar_gdb(g):
+    """Lets the engine go from a gdb running a script that ends in `continue`. SIGINT stops the engine
+    under gdb; `continue` returns, the script ends and gdb detaches, taking its breakpoints out.
+    SIGTERM is not enough: gdb 13 (Debian 12) exits on it and leaves int3 in the engine's code,
+    and the engine dies (SIGTRAP) the next time it runs through one. SIGTERM only if SIGINT did not end it."""
+    if g.poll() is not None:
+        return
+    g.send_signal(signal.SIGINT)
+    try:
+        g.wait(20)
+    except subprocess.TimeoutExpired:
+        g.terminate()
+        g.wait(20)
 
 
 def tornar_editavel(pid):

@@ -1278,7 +1278,7 @@ def caminho_ligar(srv):
 def _camadas():
     with caminho_SRV.TRAVA:
         s = caminho_SRV.sessao()
-        return 1 + max(int(n.split('.')[1]) for n in s.tensores if n.startswith('blk.'))
+        return pv.camadas_modelo(s.tensores)
 
 
 def _escritas(L, parte):
@@ -1393,7 +1393,7 @@ def por_posto(nome, manter):
 def a_mapa(_, q):
     with caminho_SRV.TRAVA:
         s = caminho_SRV.sessao()
-        total = 1 + max(int(n.split('.')[1]) for n in s.tensores if n.startswith('blk.'))
+        total = pv.camadas_modelo(s.tensores)
         aten = [L for L in range(total) if f'blk.{L}.attn_output.weight' in s.tensores]
         ssm = [L for L in range(total) if f'blk.{L}.ssm_out.weight' in s.tensores]
         falta = [L for L in range(total) if any(f'blk.{L}.{f}' in s.tensores and f'blk.{L}.{f}' not in s.ende for f in PARTES['tudo'])]
