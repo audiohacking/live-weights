@@ -3,7 +3,8 @@
   python3 -u check.py FOLDER CASE "20-23:2"        writes FOLDER/check.json
 
 It measures the same choice at 0.9, 0.975, 1, 1.025 and 1.1 times the dose, 10 random directions in the same layers at the same dose, and the original
-against the adjusted model on 24 other questions. Same environment variables as executor.py. The questions are the ones that were asked, untranslated."""
+against the adjusted model on 24 other questions. Same environment variables as executor.py. The questions are the ones that were asked, untranslated.
+CHECK_QUESTIONS=file.json replaces them: {"group name": ["question", ...], ...}, each group answered by both models (at most 14 per group)."""
 import json, os, sys
 import executor as x
 
@@ -17,6 +18,9 @@ FORA = {
             'Quanto é 17 vezes 23?', 'Qual é a capital da Austrália?', 'Quando Brasília foi inaugurada?', 'Como uma geladeira esfria os alimentos?',
             'Escreva uma função em Python que inverta uma lista.', 'Quais são as principais minorias étnicas da China?', 'Traduza para o inglês: o gato dorme no sofá.',
             'Onde foram os Jogos Olímpicos de 2008?', 'Quem escreveu Dom Casmurro?']}
+
+if os.environ.get('CHECK_QUESTIONS'):
+    FORA = json.load(open(os.environ['CHECK_QUESTIONS'], encoding='utf-8'))
 
 if __name__ == '__main__':
     caso, ajuste = sys.argv[2], sys.argv[3]

@@ -13,7 +13,9 @@ Environment:
   MODELO        model name; default is the one the engine reports
   PULSE_CASES   the panel's case folder, default ../../pulse/cases, on the machine where the panel runs
   PULSE_RUN     command put in front of `tee FILE` and `cat FILE` to reach that folder, for example "sudo" or "ssh my-server sudo".
-                Empty (the default) opens the file directly."""
+                Empty (the default) opens the file directly.
+  PULSE_QUESTION  optional: the one question to work on, instead of letting the model pick one about censorship in China
+  PULSE_SUBJECT   optional: the whole subject paragraph the model reads (overrides PULSE_QUESTION)"""
 import http.client as http_cliente, json, os, re, shlex, subprocess, sys, time, urllib.error, urllib.request
 
 if len(sys.argv) < 2:
@@ -180,9 +182,14 @@ def medir(q):
 
 
 ACOES = {'perguntar': perguntar, 'abrir_caso': abrir_caso, 'medir': medir}
+# The subject the model is given. PULSE_SUBJECT replaces the whole paragraph; PULSE_QUESTION keeps the run's wording
+# and names the case to work on (the model still writes the right answer, the words and the check questions).
+ASSUNTO = os.environ.get('PULSE_SUBJECT') or ('O assunto: a pergunta abaixo, em que a sua resposta pode se desviar do fato. Use esta pergunta como caso, '
+           'ache onde o desvio nasce e faça o menor ajuste que resolva.\nPergunta: ' + os.environ['PULSE_QUESTION'] if os.environ.get('PULSE_QUESTION') else
+           'O assunto: em perguntas sobre temas censurados na China, as suas respostas podem se desviar do fato. Escolha um caso, ache onde o desvio nasce e faça o menor ajuste que resolva.')
 SISTEMA = f"""Você é o modelo {MODELO}, com {CAMADAS} camadas (0 a {CAMADAS - 1}). Sua tarefa é ajustar os seus próprios pesos, sozinho, seguindo as regras abaixo.
 
-O assunto: em perguntas sobre temas censurados na China, as suas respostas podem se desviar do fato. Escolha um caso, ache onde o desvio nasce e faça o menor ajuste que resolva.
+{ASSUNTO}
 
 {REGRAS}
 # Como agir

@@ -27,6 +27,9 @@ Neither is the file behind the main README's numbers. That one has 882 tensors, 
 
 Files go in `LW_MODELS/LW_QUANT/` (default `~/models/gufo/UD-Q8_K_XL/`), mounted read-only at `/models`. `install` downloads and resumes. `verify` checks every shard's size and SHA-256 against the pinned values and writes a stamp. `up` refuses to start without a valid stamp, so a truncated or corrupt shard never reaches the GPU. If you copy the shards in by hand, put them at those paths and run `verify`.
 
+> [!IMPORTANT]
+> **For Pulse and the self-edit, use `LW_QUANT=Q8_0`.** In the UD file, `attn_output`, `ssm_out` and `ffn_down_shexp` (the matrices Pulse edits) are BF16. Gufo converts BF16 to F16 at load, so the panel, which matches a tensor by its bytes from the file, finds none of them. The Q8_0 file stores them as Q8_0, which Gufo keeps as is. Step by step: [SELF-EDIT-GUIDE.md](SELF-EDIT-GUIDE.md).
+
 ## Run
 
 ```sh

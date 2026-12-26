@@ -101,6 +101,10 @@ install)
         read -r f n _ <<<"$s"
         mkdir -p "$(dirname "$LW_MODELS/$f")"
         if [[ -f "$LW_MODELS/$f" && "$(stat -c %s "$LW_MODELS/$f")" == "$n" ]]; then echo "have $f"; continue; fi
+        # Shard 2 of Q8_0 and of UD-Q8_K_XL is the same file (same sha256): hard-link an existing copy
+        # of the same size instead of downloading it again. `verify` checks the hash either way.
+        same=$(find "$LW_MODELS" -type f -name '*.gguf' -size "${n}c" ! -path "$LW_MODELS/$f" 2>/dev/null | head -1)
+        if [[ -n "$same" && ! -e "$LW_MODELS/$f" ]] && ln "$same" "$LW_MODELS/$f"; then echo "linked $f -> $same"; continue; fi
         if [[ "$s" == "$DRAFT" ]]; then url="https://huggingface.co/$DRAFT_REPO/resolve/$DRAFT_REV/$(basename "$f")"
         else url="https://huggingface.co/$HF_REPO/resolve/$HF_REV/$f"; fi
         # -C - resumes a partial download.
