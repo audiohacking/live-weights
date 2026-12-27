@@ -6,7 +6,8 @@
 #   docker/lw.sh verify       check size and SHA-256 of every shard (a few minutes); `up` requires it
 #   docker/lw.sh preflight    check everything `up` needs, without starting anything
 #   docker/lw.sh up           start the pod: Gufo + panel
-#   docker/lw.sh down         stop and remove the pod (edits live only in memory: this undoes them)
+#   docker/lw.sh restart-gufo recreate only Gufo with the current settings; panel and ngrok (its URL) stay up
+#   docker/lw.sh down         stop and remove the pod, ngrok included (edits live only in memory: this undoes them)
 #   docker/lw.sh logs [gufo|panel]
 #   docker/lw.sh status
 #   docker/lw.sh export SUFFIX --pulse-case ID | --edit edicoes/FILE.pvz [--bf16 bf16] [--verify] [--dry-run]
@@ -134,6 +135,17 @@ LW_NGROK="${LW_NGROK:-$HOME/.config/ngrok/ngrok.yml}"
 NGROK_DIR="$(dirname "$LW_NGROK")"
 NGROK_IMAGE=docker.io/ngrok/ngrok:3.39.17-debian
 
+run_gufo() {   # Gufo's container in the pod (its settings are fixed when the container is made)
+    # shellcheck disable=SC2086
+    podman run -d --pod "$POD" --name lw-gufo --user 0 "${GPU[@]}" \
+        --restart on-failure:3 \
+        --health-cmd 'curl -fsS -m 10 http://127.0.0.1:8091/ready' --health-start-period 300s \
+        --health-interval 90s --health-timeout 15s --health-retries 3 \
+        -v "$LW_MODELS:/models:ro" -e GUFO_MODELS_DIR=/models \
+        "$GUFO_IMAGE" gufo serve --host 0.0.0.0 --port 8091 llm --model "/models/$GGUF" "${SPEC_ARGS[@]}" \
+        --stall-timeout-ms "${LW_STALL_MS:-120000}" ${LW_GUFO_ARGS:-}
+}
+
 case "${1:-}" in
 build)
     podman build -t "$PANEL_IMAGE" -f "$REPO/docker/Dockerfile" "$REPO"
@@ -226,13 +238,7 @@ up)
     # Gufo's own /ready probe (toolboxes quadlet.md: 300 s start period, 90 s interval); it does
     # no GPU work, and only reports: it never restarts the engine in the middle of an edit.
     # No /dev/accel/accel0: Qwen4 doesn't use the NPU, and Gufo warns heavy GPU+NPU work can hang Strix Halo.
-    podman run -d --pod "$POD" --name lw-gufo --user 0 "${GPU[@]}" \
-        --restart on-failure:3 \
-        --health-cmd 'curl -fsS -m 10 http://127.0.0.1:8091/ready' --health-start-period 300s \
-        --health-interval 90s --health-timeout 15s --health-retries 3 \
-        -v "$LW_MODELS:/models:ro" -e GUFO_MODELS_DIR=/models \
-        "$GUFO_IMAGE" gufo serve --host 0.0.0.0 --port 8091 llm --model "/models/$GGUF" "${SPEC_ARGS[@]}" \
-        --stall-timeout-ms "${LW_STALL_MS:-120000}" ${LW_GUFO_ARGS:-}
+    run_gufo
     # ngrok (optional): Cursor calls custom endpoints from its own servers, so it needs a public HTTPS URL.
     # Policy from ngrok's Cursor guide: no "Bearer <api-key>", no entry (401 before reaching Gufo).
     if [[ -s "$LW_NGROK" ]]; then
@@ -294,6 +300,14 @@ export)
     [[ " $* " == *" --dry-run "* || " $* " == *" --verify "* ]] || \
         echo "Serve it with: LW_GGUF=exports/$ORIG_STEM-$name/$(new_name "$GGUF" "$name") $0 up"
     ;;
+restart-gufo)   # new Gufo settings (LW_GUFO_ARGS, LW_GGUF, LW_SPEC...) without touching the panel or ngrok (same URL)
+    podman pod exists "$POD" || { echo "No pod: $0 up" >&2; exit 1; }
+    verified || { echo "Model $LW_QUANT not verified. Run: $0 verify" >&2; exit 1; }
+    export_ok || exit 1
+    podman rm -f lw-gufo >/dev/null
+    run_gufo
+    echo "Gufo recreated; loading takes a few seconds to minutes: $0 status"
+    ;;
 down)
     podman pod rm -f "$POD"
     ;;
@@ -309,6 +323,6 @@ status)
     fi
     ;;
 *)
-    sed -n 2,38p "$0"; exit 1
+    sed -n 2,39p "$0"; exit 1
     ;;
 esac
