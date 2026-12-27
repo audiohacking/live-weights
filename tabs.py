@@ -4590,7 +4590,7 @@ def _pulse_roda(pulsar):
             for k in BASE:
                 _pulse_passo('turning on the starting edit')
                 _pulse_poe(k)
-        if not CASO.get('palavras'):
+        if not CASO.get('palavras') or not os.path.exists(_pulse_arq(CASO['id'], '.npy')):   # a walk stopped halfway leaves the words but no direction
             _percorrer(L)
         if pulsar:
             _pulso(L)
@@ -4700,7 +4700,8 @@ def pulse_r_iniciar(_, q):
 
     def antes():
         PARAR.clear()
-        if CASO.get('pergunta') != perg or CASO.get('certa') != certa or (CASO.get('base') or '') != base or not CASO.get('palavras'):
+        if (CASO.get('pergunta') != perg or CASO.get('certa') != certa or (CASO.get('base') or '') != base or not CASO.get('palavras')
+                or not os.path.exists(_pulse_arq(CASO['id'], '.npy'))):     # a walk stopped halfway: start the case again
             CASO.clear()
             CASO.update(id=time.strftime('%Y%m%d-%H%M%S'), quando=time.strftime('%d/%m %H:%M'), pergunta=perg, certa=certa, base=base)
         elif q.get('pulso') and CASO.get('fim'):                  # another pulse on the same path: new result, new file
