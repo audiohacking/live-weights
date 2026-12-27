@@ -9,6 +9,8 @@
 #   docker/lw.sh down         stop and remove the pod (edits live only in memory: this undoes them)
 #   docker/lw.sh logs [gufo|panel]
 #   docker/lw.sh status
+#   docker/lw.sh export NAME --pulse-case ID | --edit edicoes/FILE.pvz [--bf16 bf16] [--verify] [--dry-run]
+#                 write the edits as a new model in $LW_MODELS/exports/NAME (see docker/README.md)
 #
 # Settings (environment):
 #   LW_QUANT      UD-Q8_K_XL (default) or Q8_0, both from unsloth/Qwen4-35B-A3B-GGUF
@@ -21,6 +23,9 @@
 #   LW_GGML       host path to llama.cpp libggml-base.so, only for K-quant edits (optional)
 #   LW_GUFO_ARGS  extra arguments for `gufo serve llm`, e.g. "--context 32768" (optional)
 #   LW_STALL_MS   Gufo exits (and is restarted) after this long with no progress (default 120000; 0 = off)
+#   LW_GGUF       first shard of an exported model, relative to LW_MODELS (e.g. exports/NAME/<shard 1>.gguf):
+#                 `up` serves it instead of LW_QUANT's file. Its shards must have the names and sizes of
+#                 LW_QUANT's verified shards (an export of them)
 #
 # View-only (default): every address allowed to connect (PESOS_REDES) is also listed as "this
 # machine" (PESOS_LOCAIS), which the panel lets look but never edit. LW_EDIT=1 leaves PESOS_LOCAIS
@@ -63,6 +68,8 @@ Q8_0)
 *) echo "LW_QUANT must be UD-Q8_K_XL or Q8_0" >&2; exit 1 ;;
 esac
 GGUF="${SHARDS[0]%% *}"                # first shard: what Gufo's --model gets
+ORIG_GGUF="$GGUF"
+[[ -n "${LW_GGUF:-}" ]] && GGUF="${LW_GGUF#/}"
 # DFlash2 drafter: the one Gufo 0.42 pins (same SHA-256), from its own repo.
 DRAFT_REPO=gufo-org/Qwen4-35B-A3B-DFlash2-GGUF
 DRAFT_REV=66d7eb473e4a26ce6331e7cf78a2551b439e341a
@@ -89,6 +96,20 @@ verified() {   # stamp written by `verify`, and no shard changed since
     for s in "${SHARDS[@]}"; do
         read -r f _ <<<"$s"
         [[ "$LW_MODELS/$f" -ot "$STAMP" ]] || return 1
+    done
+}
+
+export_ok() {   # LW_GGUF unset, or an export of LW_QUANT's shards: export.json beside it, same shard names and sizes
+    [[ -z "${LW_GGUF:-}" ]] && return 0
+    [[ "$GGUF" == *..* ]] && { echo "LW_GGUF must be inside LW_MODELS (no ..): only LW_MODELS is mounted" >&2; return 1; }
+    local d s f n
+    d="$(dirname "$LW_MODELS/$GGUF")"
+    [[ -f "$d/export.json" ]] || { echo "No export.json beside $LW_MODELS/$GGUF: not made by 'lw.sh export'" >&2; return 1; }
+    for s in "${SHARDS[@]}"; do
+        read -r f n _ <<<"$s"
+        [[ "$s" == "$DRAFT" ]] && continue
+        [[ -f "$d/$(basename "$f")" && "$(stat -c %s "$d/$(basename "$f")")" == "$n" ]] \
+            || { echo "$d/$(basename "$f") missing or not $n bytes" >&2; return 1; }
     done
 }
 
@@ -130,9 +151,12 @@ preflight)
     ok=1; say() { printf '%-6s %s\n' "$1" "$2"; [[ "$1" == FAIL ]] && ok=0; true; }
     podman image exists "$GUFO_IMAGE" && say ok "Gufo image $GUFO_IMAGE" || say FAIL "Gufo image missing: podman pull $GUFO_IMAGE"
     podman image exists "$PANEL_IMAGE" && say ok "panel image $PANEL_IMAGE" || say FAIL "panel image missing: $0 build"
-    if verified; then say ok "model $LW_QUANT verified ($LW_MODELS/$GGUF)$([[ $LW_SPEC == dflash2 ]] && echo ', with the DFlash2 drafter')"
+    if verified; then say ok "model $LW_QUANT verified ($LW_MODELS/$ORIG_GGUF)$([[ $LW_SPEC == dflash2 ]] && echo ', with the DFlash2 drafter')"
     elif sizes_ok; then say FAIL "model $LW_QUANT complete but not verified: $0 verify"
     else say FAIL "model $LW_QUANT (LW_SPEC=$LW_SPEC) not fully downloaded: $0 install"; fi
+    if [[ -n "${LW_GGUF:-}" ]]; then
+        export_ok && say warn "serving the exported model $LW_GGUF (edited weights; content not re-checked: lw.sh export NAME --verify)" || say FAIL "LW_GGUF=$LW_GGUF is not an export of $LW_QUANT"
+    fi
     [[ $LW_SPEC == off ]] && say ok "drafting off: slowest, safest for Pulse/Trace" \
         || say warn "drafting $LW_SPEC: ~2x faster answers; Pulse/Trace layer reads not yet verified with it (LW_SPEC=off if they fail)"
     [[ -r /dev/kfd && -d /dev/dri ]] && say ok "GPU devices /dev/kfd /dev/dri" || say FAIL "no /dev/kfd or /dev/dri"
@@ -166,6 +190,8 @@ preflight)
     ;;
 up)
     verified || { echo "Model $LW_QUANT not verified. Run: $0 install && $0 verify" >&2; exit 1; }
+    export_ok || exit 1
+    [[ -n "${LW_GGUF:-}" ]] && echo "Serving the exported model $LW_GGUF (not the pinned file)"
     podman pod exists "$POD" && { echo "Pod $POD already exists. Run: $0 down" >&2; exit 1; }
     # One pod, shared network and process namespaces: the panel sees Gufo's pid and its 127.0.0.1:8091.
     # Only the panel port is published. The model port stays inside the pod, so the panel's
@@ -212,6 +238,21 @@ json.dump([bytes(f.parts[i]).decode("utf-8", "replace") for i in f.data], open("
     echo "Started. Loading the model takes a few minutes: $0 logs gufo"
     echo "Panel ($ACCESS): http://$(hostname -I | awk '{print $1}'):$LW_PORT/ from $LW_VIEW_NETS, or http://127.0.0.1:$LW_PORT/ here"
     ;;
+export)
+    name="${2:-}"; shift 2 || true
+    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "usage: $0 export NAME --pulse-case ID | --edit edicoes/FILE.pvz [gguf_export.py options]" >&2; exit 1; }
+    [[ -n "${LW_GGUF:-}" ]] && { echo "Unset LW_GGUF: an export starts from LW_QUANT's original file" >&2; exit 1; }
+    verified || { echo "Model $LW_QUANT not verified. Run: $0 verify" >&2; exit 1; }
+    mkdir -p "$LW_MODELS/exports"
+    # LW_MODELS is mounted read-write here, once: shards with no edit are hard-linked, and a link only
+    # works inside one mount. gguf_export.py opens the original shards read-only and refuses to write
+    # into their folder. No GPU, no network; Pulse cases and edicoes/ come from this checkout.
+    podman run --rm --network none --security-opt label=disable \
+        -v "$REPO:/opt/live-weights" -v "$LW_MODELS:/models" -w /opt/live-weights \
+        "$PANEL_IMAGE" ionice -c3 python -u gguf_export.py --model "/models/$GGUF" --out "/models/exports/$name" "$@"
+    [[ " $* " == *" --dry-run "* || " $* " == *" --verify "* ]] || \
+        echo "Serve it with: LW_GGUF=exports/$name/$(basename "$GGUF") $0 up"
+    ;;
 down)
     podman pod rm -f "$POD"
     ;;
@@ -223,6 +264,6 @@ status)
     podman healthcheck run lw-gufo >/dev/null 2>&1 && echo "gufo /ready: ready" || echo "gufo /ready: not ready (loading, or down)"
     ;;
 *)
-    sed -n 2,27p "$0"; exit 1
+    sed -n 2,32p "$0"; exit 1
     ;;
 esac

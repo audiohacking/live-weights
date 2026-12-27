@@ -156,10 +156,10 @@ def ler_gguf(caminho):
     for _ in range(nt):
         nome, nd = texto(), u32()
         dims = [u64() for _ in range(nd)]
-        ts.append((nome, dims, u32(), u64()))
+        ts.append((nome, dims, f.tell(), u32(), u64()))
     base = (f.tell() + alin - 1) // alin * alin
     saida = {}
-    for nome, dims, tipo, off in ts:
+    for nome, dims, campo, tipo, off in ts:
         tn = TIPOS.get(tipo, str(tipo))
         n = int(np.prod(dims)) if dims else 1
         if tn in EDITAVEIS:
@@ -167,7 +167,7 @@ def ler_gguf(caminho):
             nbytes = n // e * b
         else:
             nbytes = None  # size comes from the distance to the next tensor
-        saida[nome] = {'dims': dims, 'tipo': tn, 'arq': caminho, 'pos': base + off, 'bytes': nbytes, 'n': n}
+        saida[nome] = {'dims': dims, 'tipo': tn, 'arq': caminho, 'pos': base + off, 'bytes': nbytes, 'n': n, 'campo': campo}   # campo: where the type is written in the header
     ordem = sorted(saida.values(), key=lambda t: t['pos'])
     total = os.path.getsize(caminho)
     for i, t in enumerate(ordem):
@@ -822,28 +822,43 @@ def cmd_restaurar(a):
         print('Nothing to restore.')
 
 
+def unitaria(r):
+    """One direction made unit length; several (rows) made orthonormal, so a shared part does not count twice."""
+    if np.ndim(r) == 2:
+        return np.linalg.qr(np.asarray(r, np.float64).T)[0].T.astype(np.float32)
+    return (r / np.linalg.norm(r)).astype(np.float32)
+
+
+def cabe_direcao(t, r):
+    """A matrix whose rows are the residual stream, of a type that can be written back."""
+    return t['tipo'] in EDITAVEIS and len(t['dims']) == 2 and t['dims'][1] == r.shape[-1]
+
+
+def direcao_bytes(t, bruto, r, forca):
+    """W' = W - forca * r (r^T W) on the bytes of one tensor (r from unitaria). Returns (new bytes, what is left along r / before)."""
+    varias = np.ndim(r) == 2
+    x = para_numeros(t['tipo'], bruto)
+    W = x.reshape(t['dims'][1], t['dims'][0])
+    proj = r @ W
+    novo = (W - (r.T @ (np.reshape(forca, (-1, 1)) * proj) if varias else forca * np.outer(r, proj))).astype(np.float32).ravel()
+    saida = para_bytes(t['tipo'], novo, x, bruto)
+    depois = r @ para_numeros(t['tipo'], saida).reshape(W.shape)
+    return saida, float(np.linalg.norm(depois) / max(np.linalg.norm(proj), 1e-12))
+
+
 def aplicar_direcao(s, r, forca, alvos, quieto=False):
     """W' = W - forca * r (r^T W) on the tensors that write to the residual stream (rows = residual).
     Always starts from the ORIGINAL bytes on disk, so repeating with another strength does not accumulate.
     r with several rows = several directions together on the same matrix (made orthonormal first, so a shared part does not count twice); forca can be one per direction."""
-    varias = np.ndim(r) == 2
-    r = (np.linalg.qr(np.asarray(r, np.float64).T)[0].T if varias else r / np.linalg.norm(r)).astype(np.float32)
+    r = unitaria(r)
     feitos, sobrou = 0, []
     for nome in sorted(s.ende):
         t = s.tensores[nome]
-        if not any(nome.endswith(a + '.weight') for a in alvos):
+        if not any(nome.endswith(a + '.weight') for a in alvos) or not cabe_direcao(t, r):
             continue
-        if t['tipo'] not in EDITAVEIS or len(t['dims']) != 2 or t['dims'][1] != r.shape[-1]:
-            continue
-        bruto = amostra_disco(t, 0, t['bytes'])
-        x = para_numeros(t['tipo'], bruto)
-        W = x.reshape(t['dims'][1], t['dims'][0])
-        proj = r @ W
-        novo = (W - (r.T @ (np.reshape(forca, (-1, 1)) * proj) if varias else forca * np.outer(r, proj))).astype(np.float32).ravel()
-        saida = para_bytes(t['tipo'], novo, x, bruto)
+        saida, resto = direcao_bytes(t, amostra_disco(t, 0, t['bytes']), r, forca)
         s.mem.gravar(s.ende[nome], saida)
-        depois = r @ para_numeros(t['tipo'], saida).reshape(W.shape)
-        sobrou.append(float(np.linalg.norm(depois) / max(np.linalg.norm(proj), 1e-12)))
+        sobrou.append(resto)
         s.est['editados'].setdefault(nome, []).append(time.strftime('%d/%m %H:%M:%S ') + f'direction strength {forca}')
         feitos += 1
     s.salvar()

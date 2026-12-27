@@ -22,6 +22,7 @@ import time
 import types
 import unicodedata
 import unittest
+import zipfile
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -3506,6 +3507,202 @@ class Nuvens(teste_unificacao_Base):
         self.assertEqual((r['modelos'], 'Gufo' in r['erro']), ([], True))
 
 
+# ===== export (gguf_export.py) =====
+import gguf_export as gx
+
+
+class Exporta(unittest.TestCase):
+    """A small made-up model in 2 shards: the export changes exactly the edited bytes, the header still reads, and the numbers are the
+    ones the panel would write in memory (aplicar_direcao on a fake session)."""
+    D = 64                                                         # residual
+
+    @classmethod
+    def setUpClass(cls):
+        from gguf import GGUFWriter, GGMLQuantizationType as Q
+        cls.dir = tempfile.mkdtemp()
+        g, D = np.random.default_rng(7), cls.D
+        cls.orig = os.path.join(cls.dir, 'orig')
+        os.makedirs(cls.orig)
+        w = GGUFWriter(os.path.join(cls.orig, 'm.gguf'), 'qwen4exp', split_max_tensors=12)
+        w.add_block_count(4)
+        w.add_string('teste.texto', 'oi')
+        w.add_array('teste.lista', ['a', 'bc', 'def'])
+        bf = lambda *f: (np.asarray(g.standard_normal(f) * .05, np.float32).view(np.uint32) >> 16).astype(np.uint16)
+        q8 = lambda lin, col: np.frombuffer(pv.para_bytes('Q8_0', (g.standard_normal(lin * col) * .05).astype(np.float32), np.zeros(lin * col, np.float32),
+                                                          bytes(lin * col // 32 * 34)), np.uint8).reshape(lin, col // 32 * 34)
+        for k in range(4):                                         # 3 trunk layers + the MTP block 3
+            w.add_tensor(f'blk.{k}.attn_norm.weight', np.ones(D, np.float32))
+            if k % 2 == 0:
+                w.add_tensor(f'blk.{k}.attn_output.weight', bf(D, 96), raw_dtype=Q.BF16)
+            else:
+                w.add_tensor(f'blk.{k}.ssm_out.weight', q8(D, 96), raw_dtype=Q.Q8_0)
+            w.add_tensor(f'blk.{k}.ffn_down_shexp.weight', (g.standard_normal((D, 32)) * .05).astype(np.float32))
+            w.add_tensor(f'blk.{k}.ffn_up_shexp.weight', bf(32, D), raw_dtype=Q.BF16)
+        w.add_tensor('blk.3.nextn.eh_proj.weight', bf(D, 2 * D), raw_dtype=Q.BF16)
+        w.add_tensor('token_embd.weight', (g.standard_normal((50, D)) * .05).astype(np.float16))
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+        w.close()
+        cls.shards = sorted(glob.glob(os.path.join(cls.orig, 'm-*-of-*.gguf')))
+        cls.ts = gx.tensores_de(cls.shards)
+        cls.casos = os.path.join(cls.dir, 'casos')
+        os.makedirs(cls.casos)
+        V = g.standard_normal((4, D)).astype(np.float32)
+        np.save(os.path.join(cls.casos, '20260101-000000.npy'), V)
+        np.save(os.path.join(cls.casos, '20260101-000001.npy'), g.standard_normal((4, D)).astype(np.float32))
+        for i, base, dose, aj in (('20260101-000000', '', 2.0, [(0, 'afrouxar')]), ('20260101-000001', '20260101-000000', 1.5, [(0, 'apertar'), (1, 'afrouxar'), (2, 'afrouxar')])):
+            json.dump({'id': i, 'base': base, 'dose': dose, 'pergunta': 'p', 'ajuste': [{'camada': c, 'modo': m} for c, m in aj]}, open(os.path.join(cls.casos, i + '.json'), 'w'))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir)
+
+    def painel(self, caso):
+        """What the panel writes in memory for the case: per layer, _pulse_poe -> aplicar_direcao on a fake session (BF16 held as F16, as on Gufo)."""
+        mem = {}
+        ts = {n: pv.marcar_f16(dict(t)) if t['tipo'] == 'BF16' else dict(t) for n, t in self.ts.items()}
+        s = SimpleNamespace(ende={n: n for n in ts}, tensores=ts, est={'editados': {}}, salvar=lambda: None, mem=SimpleNamespace(gravar=mem.__setitem__))
+        with patch.object(tabs, 'CASOS', self.casos):
+            for k, ds in tabs._direcoes(caso).items():
+                r, f = ds[0] if len(ds) == 1 else (np.array([d for d, _ in ds]), np.array([x for _, x in ds]))
+                for fam in gx.FAMILIAS:
+                    pv.aplicar_direcao(s, r, f, [f'blk.{k}.{fam}'], quieto=True)
+        return mem, ts
+
+    def exporta(self, nome, saida=None, **kw):
+        out = os.path.join(self.dir, nome)
+        args = ['--model', self.shards[0], '--out', out, *sum(([f'--{k.replace("_", "-")}'] + ([] if v is True else [str(v)]) for k, v in kw.items()), [])]
+        with contextlib.redirect_stdout(saida or io.StringIO()):
+            gx.main(args)
+        return out
+
+    def test_pulse_case_as_the_panel_writes_it(self):
+        out = self.exporta('p', pulse_case='20260101-000001', cases=self.casos)
+        mem, ts = self.painel('20260101-000001')
+        man = json.load(open(out + '/export.json'))
+        self.assertEqual(sorted(mem), ['blk.0.attn_output.weight', 'blk.0.ffn_down_shexp.weight', 'blk.1.ffn_down_shexp.weight', 'blk.1.ssm_out.weight',
+                                       'blk.2.attn_output.weight', 'blk.2.ffn_down_shexp.weight'])
+        self.assertEqual(sorted(x['nome'] for x in man['tensores']), sorted(mem))
+        self.assertEqual({x['nome']: (x['tipo_original'], x['tipo']) for x in man['tensores'] if x['tipo'] != x['tipo_original']},
+                         {'blk.0.attn_output.weight': ('BF16', 'F16'), 'blk.2.attn_output.weight': ('BF16', 'F16')})
+        novo = gx.tensores_de(gx.shards(os.path.join(out, os.path.basename(self.shards[0]))))
+        for n, t in novo.items():
+            self.assertEqual(gx._original(t), mem[n] if n in mem else gx._original(self.ts[n]), n)
+            self.assertEqual(t['tipo'], ts[n]['tipo'] if n in mem else self.ts[n]['tipo'], n)
+        self.assertEqual(gx.verificar(self.shards[0], out, gx.edicoes_pulse(self.ts, self.casos, '20260101-000001'), avisa=lambda m: None), set(mem))
+        sem = [a for a in self.shards if not any(self.ts[n]['arq'] == a for n in mem)]
+        self.assertTrue(sem)
+        for a in self.shards:                                      # shards with no edit are the same file; the others are new files
+            self.assertEqual(os.path.samefile(a, os.path.join(out, os.path.basename(a))), a in sem)
+
+    def test_header_reads_and_only_edited_bytes_differ(self):
+        from gguf import GGUFReader
+        out = self.exporta('h', pulse_case='20260101-000000', cases=self.casos, copy=True)
+        for a in self.shards:
+            d = os.path.join(out, os.path.basename(a))
+            self.assertFalse(os.path.samefile(a, d))
+            x, y = np.fromfile(a, 'u1'), np.fromfile(d, 'u1')
+            livre = np.zeros(len(x), bool)
+            for n in ('blk.0.attn_output.weight', 'blk.0.ffn_down_shexp.weight'):
+                t = self.ts[n]
+                if t['arq'] == a:
+                    livre[t['pos']:t['pos'] + t['bytes']] = True
+                    if t['tipo'] == 'BF16':
+                        livre[t['campo']:t['campo'] + 4] = True
+                        self.assertEqual(struct.unpack('<I', y[t['campo']:t['campo'] + 4].tobytes())[0], 1)
+            self.assertFalse(((x != y) & ~livre).any())
+            ra, rd = GGUFReader(a), GGUFReader(d)
+            self.assertEqual([(k, f.contents()) for k, f in ra.fields.items()], [(k, f.contents()) for k, f in rd.fields.items()])
+            for u, v in zip(ra.tensors, rd.tensors):
+                self.assertEqual((u.name, list(u.shape), u.n_bytes, u.data_offset), (v.name, list(v.shape), v.n_bytes, v.data_offset))
+                self.assertEqual(v.tensor_type.name, 'F16' if u.name == 'blk.0.attn_output.weight' else u.tensor_type.name)
+        W = pv.para_numeros('BF16', gx._original(self.ts['blk.0.attn_output.weight'])).reshape(self.D, 96)
+        r = np.load(os.path.join(self.casos, '20260101-000000.npy'))[0]
+        r = r / np.linalg.norm(r)
+        y = pv.para_numeros('F16', gx._original(pv.ler_gguf(os.path.join(out, os.path.basename(self.ts['blk.0.attn_output.weight']['arq'])))['blk.0.attn_output.weight'])).reshape(W.shape)
+        self.assertLess(np.abs(y - (W - 2 * np.outer(r, r @ W))).max(), 1e-3)          # the reflection, rounded to F16
+        self.assertLess(np.abs(r @ y + r @ W).max(), 1e-2)
+
+    def test_bf16_kept(self):
+        out = self.exporta('b', pulse_case='20260101-000000', cases=self.casos, bf16='bf16')
+        n = 'blk.0.attn_output.weight'
+        t = pv.ler_gguf(os.path.join(out, os.path.basename(self.ts[n]['arq'])))[n]
+        self.assertEqual(t['tipo'], 'BF16')
+        x = pv.para_numeros('BF16', gx._original(t))
+        y = pv.para_numeros('F16', self.painel('20260101-000000')[0][n])
+        self.assertLess(np.abs(x - y).max(), 2e-3)
+        self.assertGreater(np.abs(x - pv.para_numeros('BF16', gx._original(self.ts[n]))).max(), .01)
+
+    def test_saved_edit(self):
+        """A .pvz as a_salvar writes it (memory XOR the disk as the engine holds it) gives the same tensors as the case."""
+        mem, ts = self.painel('20260101-000001')
+        arq = os.path.join(self.dir, 'e.pvz')
+        man = {'modelo': os.path.basename(self.shards[0]), 'criado': 'x', 'tensores': []}
+        with zipfile.ZipFile(arq, 'w') as z:
+            for i, (n, b) in enumerate(sorted(mem.items())):
+                z.writestr(f't{i}', zlib.compress((np.frombuffer(b, 'u1') ^ np.frombuffer(pv.amostra_disco(ts[n], 0, ts[n]['bytes']), 'u1')).tobytes(), 1))
+                man['tensores'].append({'nome': n, 'bytes': len(b), 'tipo': ts[n]['tipo'], 'arquivo': f't{i}', 'notas': []})
+            z.writestr('manifesto.json', json.dumps(man))
+        a = self.exporta('z', edit=arq)
+        b = self.exporta('p2', pulse_case='20260101-000001', cases=self.casos)
+        for x in self.shards:
+            self.assertEqual(open(os.path.join(a, os.path.basename(x)), 'rb').read(), open(os.path.join(b, os.path.basename(x)), 'rb').read())
+        gx.verificar(self.shards[0], a, gx.edicoes_zip(self.ts, arq)[0], avisa=lambda m: None)
+        c = self.exporta('zb', edit=arq, bf16='bf16')                # BF16 back: numbers the edit did not touch keep their bytes
+        n = 'blk.0.attn_output.weight'
+        t = pv.ler_gguf(os.path.join(c, os.path.basename(self.ts[n]['arq'])))[n]
+        self.assertEqual(t['tipo'], 'BF16')
+        self.assertLess(np.abs(pv.para_numeros('BF16', gx._original(t)) - pv.para_numeros('F16', mem[n])).max(), 2e-3)
+        man['modelo'] = 'other.gguf'
+        with zipfile.ZipFile(arq, 'a') as z:
+            z.writestr('manifesto.json', json.dumps(man))
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+            self.exporta('zo', edit=arq)
+
+    def test_refuses(self):
+        with contextlib.redirect_stdout(io.StringIO()) as o:
+            with self.assertRaises(SystemExit):
+                gx.main(['--model', self.shards[0], '--out', self.orig, '--pulse-case', '20260101-000000', '--cases', self.casos])
+            self.exporta('r', pulse_case='20260101-000000', cases=self.casos)
+            with self.assertRaises(SystemExit):
+                self.exporta('r', o, pulse_case='20260101-000000', cases=self.casos)
+            self.exporta('r', pulse_case='20260101-000000', cases=self.casos, force=True)
+            self.exporta('d', pulse_case='20260101-000000', cases=self.casos, dry_run=True)
+        self.assertIn('folder of the original', o.getvalue())
+        self.assertIn('already exists', o.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(self.dir, 'd')))
+        for a in self.shards:                                      # --force on a hard-linked shard replaced the link, not the original
+            self.assertEqual(os.stat(a).st_nlink, 1 + sum(os.path.exists(os.path.join(self.dir, x, os.path.basename(a))) and os.path.samefile(a, os.path.join(self.dir, x, os.path.basename(a)))
+                                                          for x in os.listdir(self.dir) if x not in ('orig', 'casos')))
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):     # MTP block
+            gx.exportar(self.shards[0], os.path.join(self.dir, 'm'), {'blk.3.nextn.eh_proj.weight': ('BF16', lambda: b'')}, {})
+        json.dump({'id': '20260101-000002', 'base': '', 'dose': 1, 'ajuste': [{'camada': 3, 'modo': 'afrouxar'}]}, open(os.path.join(self.casos, '20260101-000002.json'), 'w'))
+        np.save(os.path.join(self.casos, '20260101-000002.npy'), np.ones((4, self.D), np.float32))
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+            gx.edicoes_pulse(self.ts, self.casos, '20260101-000002')
+        self.assertEqual(gx.tronco(self.ts), {0, 1, 2})
+        json.dump({'id': '20260101-000003', 'base': '20260101-000000', 'dose': 1, 'ajuste': [{'camada': 1, 'modo': 'afrouxar', 'pecas': ['blk.1.ssm_out.weight']}]},
+                  open(os.path.join(self.casos, '20260101-000003.json'), 'w'))
+        np.save(os.path.join(self.casos, '20260101-000003.npy'), np.ones((4, self.D), np.float32))
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()) as o:      # the panel touched other tensors: another model
+            gx.edicoes_pulse(self.ts, self.casos, '20260101-000003')
+        self.assertIn("in layer 1", o.getvalue())
+
+    def test_verify_catches_a_changed_byte(self):
+        out = self.exporta('v', pulse_case='20260101-000000', cases=self.casos, copy=True)
+        a = [x for x in self.shards if self.ts['token_embd.weight']['arq'] == x][0]
+        d = os.path.join(out, os.path.basename(a))
+        with open(d, 'r+b') as f:
+            f.seek(self.ts['token_embd.weight']['pos'] + 5)
+            c = f.read(1)
+            f.seek(-1, 1)
+            f.write(bytes([c[0] ^ 1]))
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()) as o:
+            gx.verificar(self.shards[0], out, avisa=lambda m: None)
+        self.assertIn('outside the edited tensors', o.getvalue())
+
+
 GRUPOS = {
     'regras': ({'ModeloFalso': ModeloFalso, 'Testes': Testes}, dict()),
     'unificacao': ({'Memoria': Memoria, 'Sessao': teste_unificacao_Sessao, 'Base': teste_unificacao_Base, 'Passo1': Passo1, 'Passo2': Passo2, 'Passo3': Passo3, 'Passo4': Passo4, 'Ligar': Ligar, 'load_tests': load_tests}, dict(warnings='ignore')),
@@ -3513,6 +3710,7 @@ GRUPOS = {
     'debugger': ({'Debugger': Debugger}, dict(warnings='ignore')),
     'trace': ({'Comparar': Comparar, 'Breakpoint': Breakpoint, 'DecidirConta': DecidirConta, 'LeitorTraceLe': LeitorTraceLe, 'Decidir': Decidir, 'Animacao': Animacao, 'Nuvens': Nuvens}, dict(warnings='ignore')),
     'pulse': ({'PulseMap': PulseMap, 'PulseCase': PulseCase, 'PulseRun': PulseRun, 'PulseServer': PulseServer}, dict(warnings='ignore')),
+    'export': ({'Exporta': Exporta}, dict(warnings='ignore')),
 }
 
 

@@ -115,6 +115,35 @@ Checked against Gufo 0.42's docs and gufo-org/toolboxes (host-configuration.md, 
 | Power | power-profiles-daemon `balanced` | "throughput-performance" profile for sustained inference: `powerprofilesctl set performance` here |
 | Load when Gufo starts | idle | Gufo calibrates its kernel layout during loading, so start it on an idle host |
 
+## Export edits as a new model
+
+Edits live in GPU memory. To use one outside the panel, `export` writes it as a new GGUF from the original file and the saved edit. It needs no engine or GPU, so it can run while the pod is up:
+
+```sh
+docker/lw.sh export refusal-36-38 --pulse-case 20261227-020445 --dry-run   # list the tensors it would change
+docker/lw.sh export refusal-36-38 --pulse-case 20261227-020445             # a Pulse case, with the cases it starts from
+docker/lw.sh export my-edit --edit edicoes/my-edit.pvz                     # an edit saved in the panel
+docker/lw.sh export refusal-36-38 --pulse-case 20261227-020445 --verify    # re-read both models, recompute the edit, compare
+```
+
+The model goes to `$LW_MODELS/exports/NAME/`. It has the same shard names, metadata and tensor layout as the original. Shards with no edit are hard links to the original files (no extra space). The edited shard is a copy where only the edited tensors differ. `export.json` records the source, each changed tensor and the SHA-256 of its new bytes. A Pulse case is recomputed from the file with the panel's own code (`live_weights.direcao_bytes`, the code `aplicar_direcao` uses). If the case lists other tensors than the ones the export would edit, the export stops. A saved edit is its stored difference applied to the file. The MTP block (`blk.40.nextn.*`) is never changed. The originals are only read, and their folder is refused as the output. `export` mounts `LW_MODELS` read-write because a hard link only works inside one mount.
+
+**BF16 tensors that Gufo holds as F16.** Pulse's matrices are BF16 in the UD file, and Gufo edits them as F16 (above). By default (`--bf16 f16`) the export writes them as **F16**: the bytes are the ones the edited engine held, and only the tensor's type field in the header changes (BF16 → F16, same size, same offsets). `--bf16 bf16` keeps BF16 instead. That rounds the edit to BF16's coarser precision: a Pulse case is computed on the BF16 numbers, and a saved edit has its F16 numbers rounded back. Use it if an engine refuses F16 there.
+
+Serve the export:
+
+```sh
+LW_GGUF=exports/refusal-36-38/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf docker/lw.sh preflight
+LW_GGUF=exports/refusal-36-38/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf docker/lw.sh up
+```
+
+With `LW_GGUF` set, `up` still requires the original `LW_QUANT` to be verified. It also requires `export.json` beside the file, with shards of the same names and sizes. The export's SHA-256 can't match Gufo's pinned list, so `verify` can't check it. `export NAME --verify` is the check instead. The panel then counts the exported weights as the original: Restore goes back to the export, and new edits start from it.
+
+What is and isn't known about Gufo loading an export (read in the Gufo 0.35 source; of 0.42 only the strings in its binary were looked at):
+- `gufo serve llm --model PATH` does not check the file's SHA-256 against its catalogue in 0.35 (`src/cli/serve/serve.cpp:1795-1840`: the path goes straight to the loader with an empty fingerprint). The pinned hashes are only used by `gufo model install/verify` (`src/cli/model/model.cpp:306`). The load hashes the files only to name its disk cache, and only when one is set (`src/core/gguf_identity.cpp`, `src/models/qwen38_flash_next/runner.cpp:946`). 0.42 carries the same catalogue in its binary. That it doesn't check is inferred, not tested.
+- Split files are found by name (`<name>-0000N-of-0000M.gguf` beside the first) and checked by `split.*` metadata (`src/core/gguf_reader.cpp:229-300`). The export keeps both.
+- F16 where the file had BF16: 0.35's `qwen4exp` loader takes Q8_0, BF16, F16 or F32 for `attn_output`, `ssm_out` and `ffn_down_shexp` (`src/models/qwen38_flash_next/weights.cpp:141-142, 165, 172, 216`). It binds other tensor names than this file has, though (`attn_qkv` and `ssm_alpha`, not `attn_qkv_gate` and `ssm_beta_alpha`). So 0.42 loads this file with newer code, and whether that code takes F16 there **is not verified**. It converts BF16 to F16 itself (its binary has "BF16 weights exceed the F16 range"), so F16 kernels exist for these matrices. If it refuses, export again with `--bf16 bf16`.
+
 ## Differences from a bare-metal install
 
 - **No systemd in the container.** `docker/systemd-run` and `docker/systemctl` are small shims for the Pulse and Trace helpers. They run the helpers without the MemoryMax/CPUQuota limits. **The Agent sandbox tab is refused**: its cage relies on systemd and must not be faked.
@@ -133,6 +162,7 @@ Checked against Gufo 0.42's docs and gufo-org/toolboxes (host-configuration.md, 
 | `LW_MODELS` | `~/models/gufo` | Host folder with the model files |
 | `LW_QUANT` | `UD-Q8_K_XL` | `UD-Q8_K_XL` or `Q8_0` |
 | `LW_SPEC` | `dflash2` | `dflash2`, `mtp` or `off` |
+| `LW_GGUF` | none | First shard of an exported model, relative to `LW_MODELS`; `up` serves it (see Export) |
 | `LW_GUFO_ARGS` | none | Extra `gufo serve llm` arguments, e.g. `--context 32768` |
 | `LW_PORT` | `8198` | Host port |
 | `LW_VIEW_NETS` | `192.168.188.0/24` | Networks that may open the panel; `all` = any address |
