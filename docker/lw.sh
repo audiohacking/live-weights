@@ -207,9 +207,9 @@ up)
     [[ -n "${LW_GGUF:-}" ]] && echo "Serving the exported model $LW_GGUF (not the pinned file)"
     podman pod exists "$POD" && { echo "Pod $POD already exists. Run: $0 down" >&2; exit 1; }
     # One pod, shared network and process namespaces: the panel sees Gufo's pid and its 127.0.0.1:8091.
-    # Only the panel port is published. The model port stays inside the pod, so the panel's
-    # "exclusive window" (an iptables rule in the pod) really is the only way in while weights are edited.
-    podman pod create --name "$POD" --share net,ipc,uts,pid -p "$LW_PORT:8198"
+    # Panel on LW_PORT, Gufo's OpenAI API on 8091 (no key: clients send any token). The panel's
+    # "exclusive window" only stops clients inside the pod, not these, while weights are edited.
+    podman pod create --name "$POD" --share net,ipc,uts,pid -p "$LW_PORT:8198" -p 8091:8091
     # Gufo, stock image. Drafting per LW_SPEC: Gufo states greedy output is identical with and without it.
     # shellcheck disable=SC2086
     # After a GPU reset Gufo logs event=device_lost and exits with status 75, expecting a supervisor
@@ -223,7 +223,7 @@ up)
         --health-cmd 'curl -fsS -m 10 http://127.0.0.1:8091/ready' --health-start-period 300s \
         --health-interval 90s --health-timeout 15s --health-retries 3 \
         -v "$LW_MODELS:/models:ro" -e GUFO_MODELS_DIR=/models \
-        "$GUFO_IMAGE" gufo serve --host 127.0.0.1 --port 8091 llm --model "/models/$GGUF" "${SPEC_ARGS[@]}" \
+        "$GUFO_IMAGE" gufo serve --host 0.0.0.0 --port 8091 llm --model "/models/$GGUF" "${SPEC_ARGS[@]}" \
         --stall-timeout-ms "${LW_STALL_MS:-120000}" ${LW_GUFO_ARGS:-}
     GGML=()
     if [[ -n "${LW_GGML:-}" ]]; then GGML=(-v "$LW_GGML:/opt/lib/libggml-base.so:ro" -e PESOS_GGML=/opt/lib/libggml-base.so); fi
