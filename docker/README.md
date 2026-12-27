@@ -120,24 +120,31 @@ Checked against Gufo 0.42's docs and gufo-org/toolboxes (host-configuration.md, 
 Edits live in GPU memory. To use one outside the panel, `export` writes it as a new GGUF from the original file and the saved edit. It needs no engine or GPU, so it can run while the pod is up:
 
 ```sh
-docker/lw.sh export refusal-36-38 --pulse-case 20261227-020445 --dry-run   # list the tensors it would change
-docker/lw.sh export refusal-36-38 --pulse-case 20261227-020445             # a Pulse case, with the cases it starts from
-docker/lw.sh export my-edit --edit edicoes/my-edit.pvz                     # an edit saved in the panel
-docker/lw.sh export refusal-36-38 --pulse-case 20261227-020445 --verify    # re-read both models, recompute the edit, compare
+docker/lw.sh export refusal --pulse-case 20261227-010452 --dry-run   # list the tensors it would change
+docker/lw.sh export refusal --pulse-case 20261227-010452             # a Pulse case, with the cases it starts from
+docker/lw.sh export my-edit --edit edicoes/my-edit.pvz               # an edit saved in the panel
+docker/lw.sh export refusal --pulse-case 20261227-010452 --verify    # re-read both models, recompute the edit, compare
 ```
 
-The model goes to `$LW_MODELS/exports/NAME/`. It has the same shard names, metadata and tensor layout as the original. Shards with no edit are hard links to the original files (no extra space). The edited shard is a copy where only the edited tensors differ. `export.json` records the source, each changed tensor and the SHA-256 of its new bytes. A Pulse case is recomputed from the file with the panel's own code (`live_weights.direcao_bytes`, the code `aplicar_direcao` uses). If the case lists other tensors than the ones the export would edit, the export stops. A saved edit is its stored difference applied to the file. The MTP block (`blk.40.nextn.*`) is never changed. The originals are only read, and their folder is refused as the output. `export` mounts `LW_MODELS` read-write because a hard link only works inside one mount.
+The first argument is a suffix. The new files keep the original's name, with its model and quantization, and get `-SUFFIX` before the shard number, so Gufo still finds the shards by their `-0000N-of-0000M` part:
+
+| Original | `export refusal` |
+|---|---|
+| `UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf` | `exports/Qwen4-35B-A3B-UD-Q8_K_XL-refusal/Qwen4-35B-A3B-UD-Q8_K_XL-refusal-00001-of-00002.gguf` |
+| `UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf` | `exports/Qwen4-35B-A3B-UD-Q8_K_XL-refusal/Qwen4-35B-A3B-UD-Q8_K_XL-refusal-00002-of-00002.gguf` |
+
+Only the file names change: the metadata inside (including `general.name`) and the tensor layout are the original's. Shards with no edit are hard links to the original files (no extra space). The edited shard is a copy where only the edited tensors differ. `export.json` records the source, each changed tensor and the SHA-256 of its new bytes. A Pulse case is recomputed from the file with the panel's own code (`live_weights.direcao_bytes`, the code `aplicar_direcao` uses). If the case lists other tensors than the ones the export would edit, the export stops. A saved edit is its stored difference applied to the file. The MTP block (`blk.40.nextn.*`) is never changed. The originals are only read, and their folder is refused as the output. `export` mounts `LW_MODELS` read-write because a hard link only works inside one mount.
 
 **BF16 tensors that Gufo holds as F16.** Pulse's matrices are BF16 in the UD file, and Gufo edits them as F16 (above). By default (`--bf16 f16`) the export writes them as **F16**: the bytes are the ones the edited engine held, and only the tensor's type field in the header changes (BF16 → F16, same size, same offsets). `--bf16 bf16` keeps BF16 instead. That rounds the edit to BF16's coarser precision: a Pulse case is computed on the BF16 numbers, and a saved edit has its F16 numbers rounded back. Use it if an engine refuses F16 there.
 
 Serve the export:
 
 ```sh
-LW_GGUF=exports/refusal-36-38/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf docker/lw.sh preflight
-LW_GGUF=exports/refusal-36-38/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf docker/lw.sh up
+LW_GGUF=exports/Qwen4-35B-A3B-UD-Q8_K_XL-refusal/Qwen4-35B-A3B-UD-Q8_K_XL-refusal-00001-of-00002.gguf docker/lw.sh preflight
+LW_GGUF=exports/Qwen4-35B-A3B-UD-Q8_K_XL-refusal/Qwen4-35B-A3B-UD-Q8_K_XL-refusal-00001-of-00002.gguf docker/lw.sh up
 ```
 
-With `LW_GGUF` set, `up` still requires the original `LW_QUANT` to be verified. It also requires `export.json` beside the file, with shards of the same names and sizes. The export's SHA-256 can't match Gufo's pinned list, so `verify` can't check it. `export NAME --verify` is the check instead. The panel then counts the exported weights as the original: Restore goes back to the export, and new edits start from it.
+With `LW_GGUF` set, `up` still requires the original `LW_QUANT` to be verified. It also requires `export.json` beside the file, and shards named like the original's with one suffix, of the same sizes. The export's SHA-256 can't match Gufo's pinned list, so `verify` can't check it. `export SUFFIX --verify` is the check instead. The panel then counts the exported weights as the original: Restore goes back to the export, and new edits start from it.
 
 What is and isn't known about Gufo loading an export (read in the Gufo 0.35 source; of 0.42 only the strings in its binary were looked at):
 - `gufo serve llm --model PATH` does not check the file's SHA-256 against its catalogue in 0.35 (`src/cli/serve/serve.cpp:1795-1840`: the path goes straight to the loader with an empty fingerprint). The pinned hashes are only used by `gufo model install/verify` (`src/cli/model/model.cpp:306`). The load hashes the files only to name its disk cache, and only when one is set (`src/core/gguf_identity.cpp`, `src/models/qwen38_flash_next/runner.cpp:946`). 0.42 carries the same catalogue in its binary. That it doesn't check is inferred, not tested.

@@ -3572,6 +3572,7 @@ class Exporta(unittest.TestCase):
 
     def exporta(self, nome, saida=None, **kw):
         out = os.path.join(self.dir, nome)
+        kw.setdefault('suffix', 'ed')
         args = ['--model', self.shards[0], '--out', out, *sum(([f'--{k.replace("_", "-")}'] + ([] if v is True else [str(v)]) for k, v in kw.items()), [])]
         with contextlib.redirect_stdout(saida or io.StringIO()):
             gx.main(args)
@@ -3586,7 +3587,7 @@ class Exporta(unittest.TestCase):
         self.assertEqual(sorted(x['nome'] for x in man['tensores']), sorted(mem))
         self.assertEqual({x['nome']: (x['tipo_original'], x['tipo']) for x in man['tensores'] if x['tipo'] != x['tipo_original']},
                          {'blk.0.attn_output.weight': ('BF16', 'F16'), 'blk.2.attn_output.weight': ('BF16', 'F16')})
-        novo = gx.tensores_de(gx.shards(os.path.join(out, os.path.basename(self.shards[0]))))
+        novo = gx.tensores_de(gx.shards(os.path.join(out, gx.nome_novo(self.shards[0], 'ed'))))
         for n, t in novo.items():
             self.assertEqual(gx._original(t), mem[n] if n in mem else gx._original(self.ts[n]), n)
             self.assertEqual(t['tipo'], ts[n]['tipo'] if n in mem else self.ts[n]['tipo'], n)
@@ -3594,13 +3595,13 @@ class Exporta(unittest.TestCase):
         sem = [a for a in self.shards if not any(self.ts[n]['arq'] == a for n in mem)]
         self.assertTrue(sem)
         for a in self.shards:                                      # shards with no edit are the same file; the others are new files
-            self.assertEqual(os.path.samefile(a, os.path.join(out, os.path.basename(a))), a in sem)
+            self.assertEqual(os.path.samefile(a, os.path.join(out, gx.nome_novo(a, 'ed'))), a in sem)
 
     def test_header_reads_and_only_edited_bytes_differ(self):
         from gguf import GGUFReader
         out = self.exporta('h', pulse_case='20260101-000000', cases=self.casos, copy=True)
         for a in self.shards:
-            d = os.path.join(out, os.path.basename(a))
+            d = os.path.join(out, gx.nome_novo(a, 'ed'))
             self.assertFalse(os.path.samefile(a, d))
             x, y = np.fromfile(a, 'u1'), np.fromfile(d, 'u1')
             livre = np.zeros(len(x), bool)
@@ -3620,14 +3621,14 @@ class Exporta(unittest.TestCase):
         W = pv.para_numeros('BF16', gx._original(self.ts['blk.0.attn_output.weight'])).reshape(self.D, 96)
         r = np.load(os.path.join(self.casos, '20260101-000000.npy'))[0]
         r = r / np.linalg.norm(r)
-        y = pv.para_numeros('F16', gx._original(pv.ler_gguf(os.path.join(out, os.path.basename(self.ts['blk.0.attn_output.weight']['arq'])))['blk.0.attn_output.weight'])).reshape(W.shape)
+        y = pv.para_numeros('F16', gx._original(pv.ler_gguf(os.path.join(out, gx.nome_novo(self.ts['blk.0.attn_output.weight']['arq'], 'ed')))['blk.0.attn_output.weight'])).reshape(W.shape)
         self.assertLess(np.abs(y - (W - 2 * np.outer(r, r @ W))).max(), 1e-3)          # the reflection, rounded to F16
         self.assertLess(np.abs(r @ y + r @ W).max(), 1e-2)
 
     def test_bf16_kept(self):
         out = self.exporta('b', pulse_case='20260101-000000', cases=self.casos, bf16='bf16')
         n = 'blk.0.attn_output.weight'
-        t = pv.ler_gguf(os.path.join(out, os.path.basename(self.ts[n]['arq'])))[n]
+        t = pv.ler_gguf(os.path.join(out, gx.nome_novo(self.ts[n]['arq'], 'ed')))[n]
         self.assertEqual(t['tipo'], 'BF16')
         x = pv.para_numeros('BF16', gx._original(t))
         y = pv.para_numeros('F16', self.painel('20260101-000000')[0][n])
@@ -3647,11 +3648,11 @@ class Exporta(unittest.TestCase):
         a = self.exporta('z', edit=arq)
         b = self.exporta('p2', pulse_case='20260101-000001', cases=self.casos)
         for x in self.shards:
-            self.assertEqual(open(os.path.join(a, os.path.basename(x)), 'rb').read(), open(os.path.join(b, os.path.basename(x)), 'rb').read())
+            self.assertEqual(open(os.path.join(a, gx.nome_novo(x, 'ed')), 'rb').read(), open(os.path.join(b, gx.nome_novo(x, 'ed')), 'rb').read())
         gx.verificar(self.shards[0], a, gx.edicoes_zip(self.ts, arq)[0], avisa=lambda m: None)
         c = self.exporta('zb', edit=arq, bf16='bf16')                # BF16 back: numbers the edit did not touch keep their bytes
         n = 'blk.0.attn_output.weight'
-        t = pv.ler_gguf(os.path.join(c, os.path.basename(self.ts[n]['arq'])))[n]
+        t = pv.ler_gguf(os.path.join(c, gx.nome_novo(self.ts[n]['arq'], 'ed')))[n]
         self.assertEqual(t['tipo'], 'BF16')
         self.assertLess(np.abs(pv.para_numeros('BF16', gx._original(t)) - pv.para_numeros('F16', mem[n])).max(), 2e-3)
         man['modelo'] = 'other.gguf'
@@ -3663,7 +3664,7 @@ class Exporta(unittest.TestCase):
     def test_refuses(self):
         with contextlib.redirect_stdout(io.StringIO()) as o:
             with self.assertRaises(SystemExit):
-                gx.main(['--model', self.shards[0], '--out', self.orig, '--pulse-case', '20260101-000000', '--cases', self.casos])
+                gx.main(['--model', self.shards[0], '--out', self.orig, '--suffix', 'ed', '--pulse-case', '20260101-000000', '--cases', self.casos])
             self.exporta('r', pulse_case='20260101-000000', cases=self.casos)
             with self.assertRaises(SystemExit):
                 self.exporta('r', o, pulse_case='20260101-000000', cases=self.casos)
@@ -3673,10 +3674,10 @@ class Exporta(unittest.TestCase):
         self.assertIn('already exists', o.getvalue())
         self.assertFalse(os.path.exists(os.path.join(self.dir, 'd')))
         for a in self.shards:                                      # --force on a hard-linked shard replaced the link, not the original
-            self.assertEqual(os.stat(a).st_nlink, 1 + sum(os.path.exists(os.path.join(self.dir, x, os.path.basename(a))) and os.path.samefile(a, os.path.join(self.dir, x, os.path.basename(a)))
-                                                          for x in os.listdir(self.dir) if x not in ('orig', 'casos')))
+            self.assertEqual(os.stat(a).st_nlink, 1 + sum(os.path.samefile(a, os.path.join(self.dir, x, y)) for x in os.listdir(self.dir) if x not in ('orig', 'casos')
+                                                          and os.path.isdir(os.path.join(self.dir, x)) for y in os.listdir(os.path.join(self.dir, x)) if y.endswith('.gguf')))
         with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):     # MTP block
-            gx.exportar(self.shards[0], os.path.join(self.dir, 'm'), {'blk.3.nextn.eh_proj.weight': ('BF16', lambda: b'')}, {})
+            gx.exportar(self.shards[0], os.path.join(self.dir, 'm'), {'blk.3.nextn.eh_proj.weight': ('BF16', lambda: b'')}, {}, 'ed')
         json.dump({'id': '20260101-000002', 'base': '', 'dose': 1, 'ajuste': [{'camada': 3, 'modo': 'afrouxar'}]}, open(os.path.join(self.casos, '20260101-000002.json'), 'w'))
         np.save(os.path.join(self.casos, '20260101-000002.npy'), np.ones((4, self.D), np.float32))
         with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
@@ -3689,10 +3690,28 @@ class Exporta(unittest.TestCase):
             gx.edicoes_pulse(self.ts, self.casos, '20260101-000003')
         self.assertIn("in layer 1", o.getvalue())
 
+    def test_names_keep_the_original_with_a_suffix(self):
+        self.assertEqual(gx.nome_novo('/m/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf', 'refusal-2step'), 'Qwen4-35B-A3B-UD-Q8_K_XL-refusal-2step-00001-of-00002.gguf')
+        self.assertEqual(gx.nome_novo('Qwen4-35B-A3B-Q8_0.gguf', 'x.1'), 'Qwen4-35B-A3B-Q8_0-x.1.gguf')
+        self.assertEqual(gx.nome_novo('a-00001-of-00002.gguf', None), 'a-00001-of-00002.gguf')
+        for mau in ('', '-x', 'a/b', '..', 'x-00001-of-00002'):
+            with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()):
+                gx.nome_novo('a-00001-of-00002.gguf', mau)
+        out = self.exporta('n', pulse_case='20260101-000000', cases=self.casos, suffix='refusal')
+        novos = sorted(gx.nome_novo(a, 'refusal') for a in self.shards)
+        self.assertEqual(sorted(x for x in os.listdir(out) if x.endswith('.gguf')), novos)
+        self.assertEqual(gx.shards(os.path.join(out, novos[0])), [os.path.join(out, x) for x in novos])   # found as one split model
+        man = json.load(open(os.path.join(out, 'export.json')))
+        self.assertEqual((man['sufixo'], [x['novo'] for x in man['original']]), ('refusal', novos))
+        gx.verificar(self.shards[0], out, avisa=lambda m: None)
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(io.StringIO()) as o:
+            gx.main(['--model', self.shards[0], '--out', os.path.join(self.dir, 'ns'), '--pulse-case', '20260101-000000', '--cases', self.casos])
+        self.assertIn('--suffix is needed', o.getvalue())
+
     def test_verify_catches_a_changed_byte(self):
         out = self.exporta('v', pulse_case='20260101-000000', cases=self.casos, copy=True)
         a = [x for x in self.shards if self.ts['token_embd.weight']['arq'] == x][0]
-        d = os.path.join(out, os.path.basename(a))
+        d = os.path.join(out, gx.nome_novo(a, 'ed'))
         with open(d, 'r+b') as f:
             f.seek(self.ts['token_embd.weight']['pos'] + 5)
             c = f.read(1)

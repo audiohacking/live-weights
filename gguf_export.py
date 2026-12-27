@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """gguf_export: writes edits as a new GGUF model, for an engine to load like any other.
 
-The new model has the same shards, names and metadata as the original. Only the edited tensors differ: their data,
+The new model has the same shards, metadata and layout as the original, under the original's file names with a
+suffix before the shard number: Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf with --suffix refusal becomes
+Qwen4-35B-A3B-UD-Q8_K_XL-refusal-00001-of-00002.gguf (so the model and quantization stay readable in the name,
+and the engine still finds the shards by their -0000N-of-0000M part). Only the edited tensors differ: their data,
 and their type when the engine held a BF16 tensor as F16 (see --bf16). Shards with no edit are hard-linked
 (same filesystem) or copied. The original files are only read. No engine is needed: everything comes from the
 original GGUF plus the saved edit.
 
-  python3 gguf_export.py --model FIRST.gguf --out DIR --pulse-case ID [--cases pulse/cases]
-  python3 gguf_export.py --model FIRST.gguf --out DIR --edit edicoes/NAME.pvz
+  python3 gguf_export.py --model FIRST.gguf --out DIR --suffix S --pulse-case ID [--cases pulse/cases]
+  python3 gguf_export.py --model FIRST.gguf --out DIR --suffix S --edit edicoes/NAME.pvz
   python3 gguf_export.py --model FIRST.gguf --out DIR ... --dry-run    lists what would change, writes nothing
 
 --bf16 f16 (default): an edited BF16 tensor is computed the way Gufo holds it (as F16, from the file converted to F16)
@@ -49,6 +52,23 @@ def shards(primeiro):
     if len(achados) != int(m.group(2)):
         pv.fim(f'{len(achados)} of {int(m.group(2))} shards found next to {primeiro}')
     return achados
+
+
+SUFIXO = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
+
+
+def nome_novo(arquivo, sufixo):
+    """The original's file name with the suffix before the shard number (or before .gguf when there is none).
+    sufixo None = the original name (exports made before suffixes existed)."""
+    b = os.path.basename(arquivo)
+    if sufixo is None:
+        return b
+    if not SUFIXO.fullmatch(sufixo) or re.search(r'\d{5}-of-\d{5}', sufixo):
+        pv.fim(f'Suffix {sufixo!r}: letters, digits, . _ - only, starting with a letter or digit, and no shard number')
+    m = re.fullmatch(r'(.*?)(-\d{5}-of-\d{5})?\.gguf', b)
+    if not m:
+        pv.fim(f'{b}: not a .gguf file name')
+    return f'{m.group(1)}-{sufixo}{m.group(2) or ""}.gguf'
 
 
 def tensores_de(arqs):
@@ -203,7 +223,7 @@ def _copiar(origem, destino):
             p += feito
 
 
-def exportar(primeiro, saida, edicoes, fonte, copiar=False, forcar=False, avisa=print):
+def exportar(primeiro, saida, edicoes, fonte, sufixo, copiar=False, forcar=False, avisa=print):
     """Writes the model with the edits into the folder saida. edicoes: {name: (type, bytes function)}. Returns the manifest."""
     arqs = shards(primeiro)
     ts = tensores_de(arqs)
@@ -220,15 +240,15 @@ def exportar(primeiro, saida, edicoes, fonte, copiar=False, forcar=False, avisa=
         pv.fim('The output folder is the folder of the original model: choose another one.')
     os.makedirs(saida, exist_ok=True)
     for a in arqs:
-        d = os.path.join(saida, os.path.basename(a))
+        d = os.path.join(saida, nome_novo(a, sufixo))
         if os.path.lexists(d) and not forcar:
             pv.fim(f'{d} already exists (--force replaces it)')
     if os.path.exists(os.path.join(saida, 'export.json')):
         os.remove(os.path.join(saida, 'export.json'))    # a half-written export must not look finished
-    man = {'criado': time.strftime('%Y-%m-%d %H:%M:%S'), 'fonte': fonte, 'bf16': fonte.get('bf16'),
-           'original': [{'arquivo': os.path.basename(a), 'bytes': os.path.getsize(a)} for a in arqs], 'tensores': []}
+    man = {'criado': time.strftime('%Y-%m-%d %H:%M:%S'), 'fonte': fonte, 'bf16': fonte.get('bf16'), 'sufixo': sufixo,
+           'original': [{'arquivo': os.path.basename(a), 'novo': nome_novo(a, sufixo), 'bytes': os.path.getsize(a)} for a in arqs], 'tensores': []}
     for a in arqs:
-        d = os.path.join(saida, os.path.basename(a))
+        d = os.path.join(saida, nome_novo(a, sufixo))
         aqui = sorted((n for n in edicoes if ts[n]['arq'] == a), key=lambda n: ts[n]['pos'])
         for x in (d, d + '.tmp'):
             if os.path.lexists(x):
@@ -237,15 +257,15 @@ def exportar(primeiro, saida, edicoes, fonte, copiar=False, forcar=False, avisa=
             if not copiar:
                 try:
                     os.link(a, d)
-                    avisa(f'linked   {os.path.basename(a)}')
+                    avisa(f'linked   {os.path.basename(d)}  (= {os.path.basename(a)})')
                     continue
                 except OSError:
                     pass
-            avisa(f'copying  {os.path.basename(a)} ({os.path.getsize(a) / 2**30:.1f} GB)')
+            avisa(f'copying  {os.path.basename(a)} -> {os.path.basename(d)} ({os.path.getsize(a) / 2**30:.1f} GB)')
             _copiar(a, d + '.tmp')
             os.replace(d + '.tmp', d)
             continue
-        avisa(f'copying  {os.path.basename(a)} ({os.path.getsize(a) / 2**30:.1f} GB), then {len(aqui)} edited tensor(s)')
+        avisa(f'copying  {os.path.basename(a)} -> {os.path.basename(d)} ({os.path.getsize(a) / 2**30:.1f} GB), then {len(aqui)} edited tensor(s)')
         _copiar(a, d + '.tmp')
         with open(d + '.tmp', 'r+b') as f:
             for n in aqui:
@@ -297,7 +317,7 @@ def verificar(primeiro, pasta, edicoes=None, avisa=print):
     feitos = {x['nome']: x for x in man['tensores']}
     achados = set()
     for a in shards(primeiro):
-        d = os.path.join(pasta, os.path.basename(a))
+        d = os.path.join(pasta, nome_novo(a, man.get('sufixo')))
         ta, td = pv.ler_gguf(a), pv.ler_gguf(d)
         aqui = {n for n in feitos if feitos[n]['arquivo'] == os.path.basename(a)}
         livre = sorted([(ta[n]['pos'], ta[n]['pos'] + ta[n]['bytes']) for n in aqui] +
@@ -354,6 +374,7 @@ def main(argv=None):
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument('--model', required=True, help='first shard of the original model')
     a.add_argument('--out', required=True, help='folder for the new model (not the folder of the original)')
+    a.add_argument('--suffix', help='added to the original file names, before the shard number (required to export)')
     a.add_argument('--verify', action='store_true', help='check an export already in --out against the original (reads both whole); with the source, also recomputes the edits')
     q = a.add_mutually_exclusive_group()
     q.add_argument('--pulse-case', metavar='ID', help='a saved Pulse case (with the cases it starts from)')
@@ -372,6 +393,10 @@ def main(argv=None):
         return
     if not (a.pulse_case or a.edit):
         pv.fim('one of --pulse-case or --edit is needed')
+    if not a.verify:
+        if not a.suffix:
+            pv.fim('--suffix is needed: the new files are named like the original, with it before the shard number')
+        print(f'name     {nome_novo(a.model, a.suffix)}  (from {os.path.basename(a.model)})')
     if a.pulse_case:
         ed = edicoes_pulse(ts, a.cases, a.pulse_case, a.bf16)
         fonte = {'pulse_case': a.pulse_case, 'casos': cadeia(a.cases, a.pulse_case)}
@@ -387,8 +412,8 @@ def main(argv=None):
         print(f'{"edit":8} {n:32} {ts[n]["tipo"]:>5} -> {ed[n][0]:5} {ts[n]["bytes"] / 2**20:7.1f} MB  {os.path.basename(ts[n]["arq"])}')
     if a.dry_run:
         return
-    man = exportar(a.model, a.out, ed, fonte, a.copy, a.force)
-    print(f'{len(man["tensores"])} tensor(s) edited; model in {os.path.abspath(a.out)} (first shard: {man["original"][0]["arquivo"]})')
+    man = exportar(a.model, a.out, ed, fonte, a.suffix, a.copy, a.force)
+    print(f'{len(man["tensores"])} tensor(s) edited; model in {os.path.abspath(a.out)} (first shard: {man["original"][0]["novo"]})')
 
 
 if __name__ == '__main__':

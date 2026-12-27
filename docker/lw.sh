@@ -9,8 +9,9 @@
 #   docker/lw.sh down         stop and remove the pod (edits live only in memory: this undoes them)
 #   docker/lw.sh logs [gufo|panel]
 #   docker/lw.sh status
-#   docker/lw.sh export NAME --pulse-case ID | --edit edicoes/FILE.pvz [--bf16 bf16] [--verify] [--dry-run]
-#                 write the edits as a new model in $LW_MODELS/exports/NAME (see docker/README.md)
+#   docker/lw.sh export SUFFIX --pulse-case ID | --edit edicoes/FILE.pvz [--bf16 bf16] [--verify] [--dry-run]
+#                 write the edits as a new model named like the original plus -SUFFIX before the shard number,
+#                 in $LW_MODELS/exports/<original name>-SUFFIX/ (see docker/README.md)
 #
 # Settings (environment):
 #   LW_QUANT      UD-Q8_K_XL (default) or Q8_0, both from unsloth/Qwen4-35B-A3B-GGUF
@@ -23,9 +24,10 @@
 #   LW_GGML       host path to llama.cpp libggml-base.so, only for K-quant edits (optional)
 #   LW_GUFO_ARGS  extra arguments for `gufo serve llm`, e.g. "--context 32768" (optional)
 #   LW_STALL_MS   Gufo exits (and is restarted) after this long with no progress (default 120000; 0 = off)
-#   LW_GGUF       first shard of an exported model, relative to LW_MODELS (e.g. exports/NAME/<shard 1>.gguf):
-#                 `up` serves it instead of LW_QUANT's file. Its shards must have the names and sizes of
-#                 LW_QUANT's verified shards (an export of them)
+#   LW_GGUF       first shard of an exported model, relative to LW_MODELS, as `export` prints it
+#                 (e.g. exports/Qwen4-35B-A3B-UD-Q8_K_XL-refusal/Qwen4-35B-A3B-UD-Q8_K_XL-refusal-00001-of-00002.gguf):
+#                 `up` serves it instead of LW_QUANT's file. Its shards must be LW_QUANT's verified shards'
+#                 names with one suffix, and their sizes (an export of them)
 #
 # View-only (default): every address allowed to connect (PESOS_REDES) is also listed as "this
 # machine" (PESOS_LOCAIS), which the panel lets look but never edit. LW_EDIT=1 leaves PESOS_LOCAIS
@@ -99,17 +101,28 @@ verified() {   # stamp written by `verify`, and no shard changed since
     done
 }
 
-export_ok() {   # LW_GGUF unset, or an export of LW_QUANT's shards: export.json beside it, same shard names and sizes
+new_name() {    # original shard file name with -SUFFIX before the shard number (gguf_export.nome_novo)
+    local b; b="$(basename "$1")"
+    if [[ "$b" =~ ^(.*)(-[0-9]{5}-of-[0-9]{5})\.gguf$ ]]; then echo "${BASH_REMATCH[1]}-$2${BASH_REMATCH[2]}.gguf"
+    else echo "${b%.gguf}-$2.gguf"; fi
+}
+ORIG_STEM="$(basename "$ORIG_GGUF")"; ORIG_STEM="${ORIG_STEM%.gguf}"; ORIG_STEM="${ORIG_STEM%-[0-9][0-9][0-9][0-9][0-9]-of-[0-9][0-9][0-9][0-9][0-9]}"
+
+export_ok() {   # LW_GGUF unset, or an export of LW_QUANT's shards: export.json beside it, the original names plus one suffix, same sizes
     [[ -z "${LW_GGUF:-}" ]] && return 0
     [[ "$GGUF" == *..* ]] && { echo "LW_GGUF must be inside LW_MODELS (no ..): only LW_MODELS is mounted" >&2; return 1; }
-    local d s f n
+    local d s f n suf b tail
     d="$(dirname "$LW_MODELS/$GGUF")"
     [[ -f "$d/export.json" ]] || { echo "No export.json beside $LW_MODELS/$GGUF: not made by 'lw.sh export'" >&2; return 1; }
+    b="$(basename "$GGUF")"; tail="$(basename "$ORIG_GGUF")"; tail="${tail#"$ORIG_STEM"}"
+    suf="${b#"$ORIG_STEM"-}"; suf="${suf%"$tail"}"
+    [[ "$b" == "$ORIG_STEM-$suf$tail" && "$suf" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+        || { echo "LW_GGUF: $b is not $ORIG_STEM-<suffix>$tail (an export of $LW_QUANT)" >&2; return 1; }
     for s in "${SHARDS[@]}"; do
         read -r f n _ <<<"$s"
         [[ "$s" == "$DRAFT" ]] && continue
-        [[ -f "$d/$(basename "$f")" && "$(stat -c %s "$d/$(basename "$f")")" == "$n" ]] \
-            || { echo "$d/$(basename "$f") missing or not $n bytes" >&2; return 1; }
+        f="$(new_name "$f" "$suf")"
+        [[ -f "$d/$f" && "$(stat -c %s "$d/$f")" == "$n" ]] || { echo "$d/$f missing or not $n bytes" >&2; return 1; }
     done
 }
 
@@ -240,7 +253,7 @@ json.dump([bytes(f.parts[i]).decode("utf-8", "replace") for i in f.data], open("
     ;;
 export)
     name="${2:-}"; shift 2 || true
-    [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "usage: $0 export NAME --pulse-case ID | --edit edicoes/FILE.pvz [gguf_export.py options]" >&2; exit 1; }
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "usage: $0 export SUFFIX --pulse-case ID | --edit edicoes/FILE.pvz [gguf_export.py options]" >&2; exit 1; }
     [[ -n "${LW_GGUF:-}" ]] && { echo "Unset LW_GGUF: an export starts from LW_QUANT's original file" >&2; exit 1; }
     verified || { echo "Model $LW_QUANT not verified. Run: $0 verify" >&2; exit 1; }
     mkdir -p "$LW_MODELS/exports"
@@ -249,9 +262,9 @@ export)
     # into their folder. No GPU, no network; Pulse cases and edicoes/ come from this checkout.
     podman run --rm --network none --security-opt label=disable \
         -v "$REPO:/opt/live-weights" -v "$LW_MODELS:/models" -w /opt/live-weights \
-        "$PANEL_IMAGE" ionice -c3 python -u gguf_export.py --model "/models/$GGUF" --out "/models/exports/$name" "$@"
+        "$PANEL_IMAGE" ionice -c3 python -u gguf_export.py --model "/models/$GGUF" --out "/models/exports/$ORIG_STEM-$name" --suffix "$name" "$@"
     [[ " $* " == *" --dry-run "* || " $* " == *" --verify "* ]] || \
-        echo "Serve it with: LW_GGUF=exports/$name/$(basename "$GGUF") $0 up"
+        echo "Serve it with: LW_GGUF=exports/$ORIG_STEM-$name/$(new_name "$GGUF" "$name") $0 up"
     ;;
 down)
     podman pod rm -f "$POD"
@@ -264,6 +277,6 @@ status)
     podman healthcheck run lw-gufo >/dev/null 2>&1 && echo "gufo /ready: ready" || echo "gufo /ready: not ready (loading, or down)"
     ;;
 *)
-    sed -n 2,32p "$0"; exit 1
+    sed -n 2,34p "$0"; exit 1
     ;;
 esac
