@@ -24,6 +24,10 @@
 #   LW_GGML       host path to llama.cpp libggml-base.so, only for K-quant edits (optional)
 #   LW_GUFO_ARGS  extra arguments for `gufo serve llm`, e.g. "--context 32768" (optional)
 #   LW_STALL_MS   Gufo exits (and is restarted) after this long with no progress (default 120000; 0 = off)
+#   LW_NGROK      ngrok's own config file, with your authtoken (default ~/.config/ngrok/ngrok.yml). If it exists,
+#                 `up` also starts ngrok: a public HTTPS URL to Gufo's API (for Cursor), which only accepts
+#                 requests with "Authorization: Bearer <key in ~/.config/ngrok/gufo-api-key>" (made on first use).
+#                 `status` prints the URL
 #   LW_GGUF       first shard of an exported model, relative to LW_MODELS, as `export` prints it
 #                 (e.g. exports/Qwen4-35B-A3B-UD-Q8_K_XL-refusal/Qwen4-35B-A3B-UD-Q8_K_XL-refusal-00001-of-00002.gguf):
 #                 `up` serves it instead of LW_QUANT's file. Its shards must be LW_QUANT's verified shards'
@@ -126,6 +130,10 @@ export_ok() {   # LW_GGUF unset, or an export of LW_QUANT's shards: export.json 
     done
 }
 
+LW_NGROK="${LW_NGROK:-$HOME/.config/ngrok/ngrok.yml}"
+NGROK_DIR="$(dirname "$LW_NGROK")"
+NGROK_IMAGE=docker.io/ngrok/ngrok:3.39.17-debian
+
 case "${1:-}" in
 build)
     podman build -t "$PANEL_IMAGE" -f "$REPO/docker/Dockerfile" "$REPO"
@@ -225,6 +233,26 @@ up)
         -v "$LW_MODELS:/models:ro" -e GUFO_MODELS_DIR=/models \
         "$GUFO_IMAGE" gufo serve --host 0.0.0.0 --port 8091 llm --model "/models/$GGUF" "${SPEC_ARGS[@]}" \
         --stall-timeout-ms "${LW_STALL_MS:-120000}" ${LW_GUFO_ARGS:-}
+    # ngrok (optional): Cursor calls custom endpoints from its own servers, so it needs a public HTTPS URL.
+    # Policy from ngrok's Cursor guide: no "Bearer <api-key>", no entry (401 before reaching Gufo).
+    if [[ -s "$LW_NGROK" ]]; then
+        [[ -s "$NGROK_DIR/gufo-api-key" ]] || (umask 077; openssl rand -hex 32 > "$NGROK_DIR/gufo-api-key")
+        (umask 077; cat > "$NGROK_DIR/gufo-policy.yml" <<YML
+on_http_request:
+  - expressions:
+      - "!hasReqHeader('Authorization') || getReqHeader('Authorization')[0] != 'Bearer $(cat "$NGROK_DIR/gufo-api-key")'"
+    actions:
+      - type: deny
+        config:
+          status_code: 401
+YML
+)
+        # --user 0 = you on the host (rootless), so it can read your 600 files
+        podman run -d --pod "$POD" --name lw-ngrok --user 0 --restart on-failure:3 --security-opt label=disable \
+            -v "$LW_NGROK:/etc/ngrok/ngrok.yml:ro" -v "$NGROK_DIR/gufo-policy.yml:/etc/ngrok/gufo-policy.yml:ro" \
+            "$NGROK_IMAGE" http 8091 --config /etc/ngrok/ngrok.yml --traffic-policy-file /etc/ngrok/gufo-policy.yml \
+            --log stdout --log-format logfmt
+    fi
     GGML=()
     if [[ -n "${LW_GGML:-}" ]]; then GGML=(-v "$LW_GGML:/opt/lib/libggml-base.so:ro" -e PESOS_GGML=/opt/lib/libggml-base.so); fi
     # Panel: root inside the rootless user namespace (= you on the host), with ptrace for
@@ -275,8 +303,12 @@ logs)
 status)
     podman pod ps --filter name="$POD"; podman ps --pod --filter pod="$POD"
     podman healthcheck run lw-gufo >/dev/null 2>&1 && echo "gufo /ready: ready" || echo "gufo /ready: not ready (loading, or down)"
+    if podman container exists lw-ngrok; then
+        u="$(podman logs lw-ngrok 2>&1 | grep -o 'url=https://[^ ]*' | tail -1)"
+        echo "public API (Cursor): ${u#url=}/v1   key: $(cat "$NGROK_DIR/gufo-api-key")"
+    fi
     ;;
 *)
-    sed -n 2,34p "$0"; exit 1
+    sed -n 2,38p "$0"; exit 1
     ;;
 esac
